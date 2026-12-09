@@ -3,6 +3,7 @@
 [![CI](https://github.com/Yuyuano/shared-dir-widget/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/shared-dir-widget/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/shared-dir-widget/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/shared-dir-widget/actions/workflows/release.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4)](#平台与下载)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Windows 桌面常驻挂件：监控一个或多个 UNC 共享目录，在文件新增、修改、删除、移动时近乎实时地通知用户。
 
@@ -123,3 +124,7 @@ python tests/test_agents_docs.py -v
 - 大文件拷贝在稳定判定通过前不会上报；这是准确性成本。
 - 断网恢复会触发全量校验并补报，`recovered.missedCount` 为补报路径数。
 - 当前尚未在真实 SMB 与完整安装/UI 流程上完成验收，详见 [testing-and-verification.md](docs/agent-guides/testing-and-verification.md)。
+
+## 许可
+
+[MIT](LICENSE) © 2026 Yuyuano
