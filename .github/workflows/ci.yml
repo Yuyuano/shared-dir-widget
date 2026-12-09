@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 前端：类型检查、单测、产物构建
+  frontend:
+    name: 前端（typecheck / test / build）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 类型检查
+        run: pnpm typecheck
+
+      - name: 单元测试
+        run: pnpm test
+
+      - name: 构建前端产物
+        run: pnpm build
+
+  # Rust：格式、静态检查、单元 + 本地 NTFS 端到端测试
+  rust:
+    name: Rust（fmt / clippy / test）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装前端依赖（generate_context! 需要 dist）
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建前端产物
+        run: pnpm build
+
+      - name: 格式检查
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: 静态检查
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --features desktop -- -D warnings
+
+      - name: 测试
+        working-directory: src-tauri
+        run: cargo test
+
+  # 文档：AGENTS.md 结构与链接校验（纯标准库 Python）
+  docs:
+    name: 文档校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 校验 AGENTS.md 结构、链接与路由
+        run: python tests/test_agents_docs.py -v
