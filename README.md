@@ -114,7 +114,7 @@ python tests/test_agents_docs.py -v
 ## 产物
 
 - Windows 可执行文件：`src-tauri/target/release/shared-dir-widget.exe`
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.3_x64-setup.exe`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.2_x64-setup.exe`
 
 ## 使用
 
