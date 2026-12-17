@@ -1377,6 +1377,36 @@ describe('IndexedDB 图片存储（内存 fake）', () => {
     expect(fake.closeCount).toBe(fake.openCount);
   });
 
+  it('保留合法 width / height 像素尺寸（供裁剪换算），丢弃非法尺寸与多余字段', async () => {
+    const sized = { dataUrl: VALID_DATA_URL, name: 'wall.png', width: 1600, height: 900, extra: 1 };
+    await saveBackgroundImage(sized as StoredBackgroundImage);
+    expect(imageStore(fake).get(BACKGROUND_IMAGE_KEY)).toEqual({
+      dataUrl: VALID_DATA_URL,
+      name: 'wall.png',
+      width: 1600,
+      height: 900,
+    });
+    await expect(loadBackgroundImage()).resolves.toEqual({
+      dataUrl: VALID_DATA_URL,
+      name: 'wall.png',
+      width: 1600,
+      height: 900,
+    });
+
+    for (const dims of [
+      { width: 0, height: 900 },
+      { width: 1600, height: 0 },
+      { width: '1600', height: 900 },
+      { width: 1600 },
+      { width: NaN, height: 900 },
+      { width: 1600.5, height: 900 },
+      { width: 1600, height: 2_000_000 },
+    ]) {
+      imageStore(fake).set(BACKGROUND_IMAGE_KEY, { dataUrl: VALID_DATA_URL, name: 'wall.png', ...dims });
+      await expect(loadBackgroundImage()).resolves.toEqual({ dataUrl: VALID_DATA_URL, name: 'wall.png' });
+    }
+  });
+
   it('记录缺失、结构损坏或 dataUrl 非法时 load 返回 null', async () => {
     const corruptRecords: unknown[] = [
       null,

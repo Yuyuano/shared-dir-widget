@@ -2,7 +2,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackgroundController } from '../hooks/useBackground';
-import { DEFAULT_BACKGROUND_SETTINGS } from '../lib/background';
+import { DEFAULT_BACKGROUND_CROP, DEFAULT_BACKGROUND_SETTINGS } from '../lib/background';
 import { DEFAULT_SCAN_CONFIG } from '../lib/events';
 import { SettingsPanel } from './SettingsPanel';
 
@@ -30,6 +30,7 @@ beforeEach(() => {
 function makeBackground(overrides: Partial<BackgroundController> = {}): BackgroundController {
   return {
     settings: { ...DEFAULT_BACKGROUND_SETTINGS },
+    crop: { ...DEFAULT_BACKGROUND_CROP },
     customImage: null,
     busy: false,
     error: null,
@@ -40,6 +41,7 @@ function makeBackground(overrides: Partial<BackgroundController> = {}): Backgrou
     setBrightness: vi.fn(),
     setSaturation: vi.fn(),
     applyImageFile: vi.fn(async () => true),
+    applyCrop: vi.fn(async () => true),
     removeImage: vi.fn(async () => undefined),
     reset: vi.fn(),
     clearError: vi.fn(),

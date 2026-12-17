@@ -19,6 +19,10 @@ import {
   BACKGROUND_SATURATION_MIN,
   BACKGROUND_TRANSPARENCY_MAX,
   BACKGROUND_TRANSPARENCY_MIN,
+  CROP_TARGET_ASPECT,
+  DEFAULT_BACKGROUND_CROP,
+  cropRectForMode,
+  type BackgroundCrop,
   type BackgroundSettings as BackgroundSettingsValue,
   type StoredBackgroundImage,
 } from '../lib/background';
@@ -53,6 +57,7 @@ interface Overrides {
   customImage?: StoredBackgroundImage | null;
   busy?: boolean;
   error?: string | null;
+  crop?: BackgroundCrop;
 }
 
 function setup(overrides: Overrides = {}) {
@@ -63,12 +68,14 @@ function setup(overrides: Overrides = {}) {
   const onBrightnessChange = vi.fn();
   const onSaturationChange = vi.fn();
   const onChooseImage = vi.fn().mockResolvedValue(undefined);
+  const onApplyCrop = vi.fn().mockResolvedValue(true);
   const onRemoveImage = vi.fn().mockResolvedValue(undefined);
   const onReset = vi.fn();
   const onClearError = vi.fn();
 
   let current: BackgroundSettingsProps = {
     settings: { ...BASE_SETTINGS, ...overrides.settings },
+    crop: overrides.crop ?? DEFAULT_BACKGROUND_CROP,
     customImage: overrides.customImage ?? null,
     busy: overrides.busy ?? false,
     error: overrides.error ?? null,
@@ -79,6 +86,7 @@ function setup(overrides: Overrides = {}) {
     onBrightnessChange,
     onSaturationChange,
     onChooseImage,
+    onApplyCrop,
     onRemoveImage,
     onReset,
     onClearError,
@@ -91,6 +99,7 @@ function setup(overrides: Overrides = {}) {
     current = {
       ...current,
       settings: { ...current.settings, ...next.settings },
+      crop: next.crop === undefined ? current.crop : next.crop,
       customImage: next.customImage === undefined ? current.customImage : next.customImage,
       busy: next.busy === undefined ? current.busy : next.busy,
       error: next.error === undefined ? current.error : next.error,
@@ -108,6 +117,7 @@ function setup(overrides: Overrides = {}) {
     onBrightnessChange,
     onSaturationChange,
     onChooseImage,
+    onApplyCrop,
     onRemoveImage,
     onReset,
     onClearError,
@@ -761,5 +771,181 @@ describe('BackgroundSettings · 忙碌与错误', () => {
 
     expect(onClearError).toHaveBeenCalledTimes(1);
     expect(onChoice).not.toHaveBeenCalled();
+  });
+});
+
+describe('BackgroundSettings · 裁剪与便签预览', () => {
+  const SIZED_IMAGE: StoredBackgroundImage = { ...CUSTOM_IMAGE, width: 1600, height: 900 };
+
+  it('有自定义图片时才出现裁剪入口；应用成功后关闭编辑器并回传裁剪与图片尺寸', async () => {
+    const empty = setup({ settings: { choice: 'custom' } });
+    expect(screen.queryByRole('button', { name: '裁剪' })).not.toBeInTheDocument();
+    empty.unmount();
+
+    const { onApplyCrop } = setup({
+      settings: { choice: 'custom' },
+      customImage: SIZED_IMAGE,
+    });
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '裁剪' }));
+    expect(screen.getByRole('heading', { name: '裁剪背景' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '裁剪' })).toHaveAttribute('aria-expanded', 'true');
+    expect(
+      within(screen.getByRole('group', { name: '裁剪目标' })).getByRole('button', { name: /大窗/ }),
+    ).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: '应用裁剪' }));
+    await waitFor(() =>
+      expect(onApplyCrop).toHaveBeenCalledWith(DEFAULT_BACKGROUND_CROP, { width: 1600, height: 900 }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('应用未保存成功（返回 false）时编辑器保持打开；取消关闭且不再调用应用', async () => {
+    const { onApplyCrop } = setup({
+      settings: { choice: 'custom' },
+      customImage: SIZED_IMAGE,
+    });
+    onApplyCrop.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole('button', { name: '裁剪' }));
+    fireEvent.click(screen.getByRole('button', { name: '应用裁剪' }));
+    await waitFor(() => expect(onApplyCrop).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('heading', { name: '裁剪背景' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+    expect(onApplyCrop).toHaveBeenCalledTimes(1);
+  });
+
+  it('「裁剪」是真正的展开 / 收起开关：aria-controls 指向编辑区，关闭后焦点回到触发按钮', () => {
+    setup({ settings: { choice: 'custom' }, customImage: SIZED_IMAGE });
+    const trigger = screen.getByRole('button', { name: '裁剪' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    const controls = trigger.getAttribute('aria-controls');
+    expect(controls).toBeTruthy();
+    trigger.focus();
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const host = document.getElementById(controls ?? '');
+    expect(host).not.toBeNull();
+    expect(host).toContainElement(screen.getByRole('heading', { name: '裁剪背景' }));
+
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const cancel = screen.getByRole('button', { name: '取消' });
+    cancel.focus();
+    fireEvent.click(cancel);
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('「更换图片 / 移除图片 / 恢复默认」先关闭裁剪编辑器，不留下旧草稿', () => {
+    const { onRemoveImage, onReset } = setup({
+      settings: { choice: 'custom' },
+      customImage: SIZED_IMAGE,
+    });
+    const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {});
+
+    fireEvent.click(screen.getByRole('button', { name: '裁剪' }));
+    fireEvent.click(screen.getByRole('button', { name: '更换图片' }));
+    expect(clickSpy).toHaveBeenCalled();
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '裁剪' }));
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }));
+    expect(onReset).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '裁剪' }));
+    fireEvent.click(screen.getByRole('button', { name: '移除图片' }));
+    expect(onRemoveImage).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('heading', { name: '裁剪背景' })).not.toBeInTheDocument();
+  });
+
+  it('预览可切换大窗 / 便签形态，并按对应的裁剪选区渲染（便签自动取景会换算）', () => {
+    const crop: BackgroundCrop = {
+      large: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
+      noteMode: 'auto',
+      note: null,
+    };
+    const { container } = setup({
+      settings: { choice: 'custom' },
+      customImage: SIZED_IMAGE,
+      crop,
+    });
+    const preview = () => container.querySelector<HTMLElement>('.appearance-preview')!;
+    const art = () => preview().querySelector<HTMLElement>('.app__backdrop__art')!;
+
+    expect(preview()).toHaveAttribute('data-preview-mode', 'large');
+    expect(screen.getByRole('button', { name: '预览大窗形态' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(art()).toHaveClass('app__backdrop__art--cropped');
+    expect(art().style.getPropertyValue('--bg-crop-x')).toBe('0.1');
+    expect(art().style.getPropertyValue('--bg-crop-w')).toBe('0.5');
+
+    fireEvent.click(screen.getByRole('button', { name: '预览便签形态' }));
+    expect(preview()).toHaveAttribute('data-preview-mode', 'note');
+    expect(preview().querySelector('.app__backdrop')).toHaveAttribute('data-mode', 'note');
+    expect(screen.getByRole('button', { name: '预览便签形态' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const expected = cropRectForMode(crop, 'note', 1600, 900)!;
+    expect(art()).toHaveClass('app__backdrop__art--cropped');
+    expect(Number(art().style.getPropertyValue('--bg-crop-x'))).toBeCloseTo(expected.x, 5);
+    expect(Number(art().style.getPropertyValue('--bg-crop-w'))).toBeCloseTo(expected.width, 5);
+    expect(Number(art().style.getPropertyValue('--bg-crop-h'))).toBeCloseTo(expected.height, 5);
+
+    fireEvent.click(screen.getByRole('button', { name: '预览大窗形态' }));
+    expect(preview()).toHaveAttribute('data-preview-mode', 'large');
+    expect(art().style.getPropertyValue('--bg-crop-x')).toBe('0.1');
+  });
+
+  it('便签自定义选区在预览里也使用自己的选区变量', () => {
+    const { container } = setup({
+      settings: { choice: 'custom' },
+      customImage: SIZED_IMAGE,
+      crop: {
+        large: null,
+        noteMode: 'custom',
+        note: { x: 0.3, y: 0.2, width: 0.2, height: 0.25 },
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '预览便签形态' }));
+    const art = container.querySelector<HTMLElement>('.appearance-preview .app__backdrop__art')!;
+    expect(art).toHaveClass('app__backdrop__art--cropped');
+    expect(art.style.getPropertyValue('--bg-crop-y')).toBe('0.2');
+    expect(art.style.getPropertyValue('--bg-crop-w')).toBe('0.2');
+
+    // 切回大窗：没有 large 选区时预览保持单选区、无裁剪变量（CSS cover 整图）。
+    fireEvent.click(screen.getByRole('button', { name: '预览大窗形态' }));
+    expect(art).not.toHaveClass('app__backdrop__art--cropped');
+    expect(art.style.getPropertyValue('--bg-crop-w')).toBe('');
+  });
+
+  it('图片记录没有像素尺寸时，便签自动取景不会凭空计算（预览仍用 CSS cover，不崩溃）', () => {
+    setup({
+      settings: { choice: 'custom' },
+      customImage: CUSTOM_IMAGE,
+      crop: {
+        large: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
+        noteMode: 'auto',
+        note: null,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '预览便签形态' }));
+    const art = document.querySelector<HTMLElement>('.appearance-preview .app__backdrop__art')!;
+    expect(art).not.toHaveClass('app__backdrop__art--cropped');
+    expect(CROP_TARGET_ASPECT.note).toBeCloseTo(340 / 430, 6);
   });
 });

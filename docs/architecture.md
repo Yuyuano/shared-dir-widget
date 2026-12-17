@@ -158,7 +158,7 @@ type ScanEvent =
 - 托盘图标常驻：左键单击显示并聚焦窗口；菜单提供“显示便签 / 隐藏到托盘 / 立即校验 / 退出”。最小化与关闭都隐藏到托盘，只有“退出”销毁进程。
 - 关闭拦截由 Rust `on_window_event(CloseRequested)` 完成：`prevent_close` + `hide`，隐藏期间扫描继续运行；前端关闭按钮只调 `window.close()`。
 - 置顶按钮调用 `setAlwaysOnTop`，默认开启并持久化到 `localStorage`；capability 需授予 `core:window:allow-set-always-on-top`。
-- **自定义背景**：默认材质继续透出 Windows Acrylic；设置面板可在 4 套内置氛围（晨雾 / 极光 / 暮色 / 湖光）或一张本机图片之间选择，并调节 0–24px 模糊、0–100% 透明度、35–85% 遮罩、50–150% 亮度与 0–200% 饱和度（默认 0px / 0% / 55% / 100% / 100%）。它只是前端外观层，不改变 Rust 窗口材质、扫描配置或事件契约；背景偏好与图片分别存 `localStorage` 与 `IndexedDB`，仅保存在本机，读取或写入失败时显式提示并回退默认材质。详见 [frontend-ui](agent-guides/frontend-ui.md) §1.3。
+- **自定义背景**：默认材质继续透出 Windows Acrylic；设置面板可在 4 套内置氛围（晨雾 / 极光 / 暮色 / 湖光）或一张本机图片之间选择，并调节 0–24px 模糊、0–100% 透明度、35–85% 遮罩、50–150% 亮度与 0–200% 饱和度（默认 0px / 0% / 55% / 100% / 100%）。自定义图片另有**裁剪**：大窗（760×560）与便签（340×430）各有一个保持窗口宽高比的归一化选区；便签可选「自动缩放（原行为）」或「自定义选区」——未裁剪时自动模式仍走整图 CSS `cover`，有大窗裁剪时取大窗画面在便签比例内的居中 `cover`。有裁剪时大窗 / 便签图层按 180ms 淡入切换并配合 200ms 窗口尺寸补间。它只是前端外观层，不改变 Rust 窗口材质、扫描配置或事件契约；背景偏好与图片分别存 `localStorage` 与 `IndexedDB`，仅保存在本机，读取或写入失败时显式提示并回退默认材质。详见 [frontend-ui](agent-guides/frontend-ui.md) §1.3。
 - 视觉规范：Fluent 2 中性层与 4px 间距基线，叠加 Linear/Raycast 式高密度列表（31–40px 行、12–13px 正文、单一强调色）；具体 token 见 [frontend-ui](agent-guides/frontend-ui.md) §1.1。
 
 
@@ -177,7 +177,7 @@ type ScanEvent =
 
 配置持久化到 Tauri `app_config_dir()/config.json`，采用“临时文件 + 原子替换”；`update_config` 先校验再落盘。修改 `roots`、缓冲区或 watcher 相关参数需要重启 watcher，其余参数热更新。
 
-窗口背景属于纯前端外观偏好，**不进入 `ScanConfig`**：选择 / 模糊 / 透明度 / 遮罩 / 亮度 / 饱和度存 `localStorage`（`shareddir.widget.background`），自定义图片存 `IndexedDB`（`shareddir-widget-background` / `images` / `custom`），不参与扫描、不经过 `update_config`，也不会随配置导出或上传。
+窗口背景属于纯前端外观偏好，**不进入 `ScanConfig`**：选择 / 模糊 / 透明度 / 遮罩 / 亮度 / 饱和度存 `localStorage`（`shareddir.widget.background`）；大窗裁剪、便签显示方式（`auto` / `custom`）与便签选区存 `shareddir.widget.background.crop`（归一化 0–1 坐标，缺省 / 损坏回退自动）；自定义图片存 `IndexedDB`（`shareddir-widget-background` / `images` / `custom`，记录可带 `width` / `height` 像素尺寸供比例换算）。裁剪不参与扫描、不经过 `update_config`，也不会随配置导出或上传；新换图 / 移除图片 / 恢复默认会回到全部自动取景。
 
 ## 8. 可靠性规则
 

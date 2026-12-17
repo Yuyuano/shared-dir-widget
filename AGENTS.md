@@ -59,7 +59,7 @@ pnpm tauri dev --features desktop      # 同时启动 Vite 与桌面壳
 pnpm tauri build --features desktop    # 产出 NSIS 安装包
 ```
 
-> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地。已实际通过：`cargo test`（105 个单元测试 + 2 个本地端到端测试）、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（317 个前端用例）/ `build`、`pnpm tauri build`（NSIS）。安装包位于 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.1_x64-setup.exe`。真实 SMB 共享、完整安装/UI 端到端验收与置顶/右键菜单实机点击仍需人工完成，不要把这些能力描述成已验收。
+> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地。已实际通过：`cargo test`（105 个单元测试 + 2 个本地端到端测试）、`cargo clippy --all-targets --features desktop -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（403 个前端用例）/ `build`、`pnpm tauri build --features desktop`（NSIS）。安装包位于 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.3_x64-setup.exe`。真实 SMB 共享、完整安装/UI 端到端验收与置顶/右键菜单实机点击仍需人工完成，不要把这些能力描述成已验收。
 
 **不要**：编造不存在的测试命令，或把未真正执行的命令写成“已通过”。先跑，再写结论。
 

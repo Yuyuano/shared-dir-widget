@@ -10,8 +10,10 @@
  */
 import {
   useId,
+  useEffect,
   useMemo,
   useRef,
+  useState,
   type ChangeEvent,
   type CSSProperties,
   type ReactElement,
@@ -29,14 +31,20 @@ import {
   BACKGROUND_SATURATION_MIN,
   BACKGROUND_TRANSPARENCY_MAX,
   BACKGROUND_TRANSPARENCY_MIN,
+  cropRectForMode,
+  isValidImageSize,
   type BackgroundChoice,
+  type BackgroundCrop,
   type BackgroundSettings,
+  type CropRect,
   type StoredBackgroundImage,
 } from '../lib/background';
+import { BackgroundCropEditor } from './BackgroundCropEditor';
 import { ActivityIcon, CheckIcon, PlusIcon } from './icons';
 
 export interface BackgroundSettingsProps {
   settings: BackgroundSettings;
+  crop: BackgroundCrop;
   customImage: StoredBackgroundImage | null;
   busy: boolean;
   error: string | null;
@@ -47,6 +55,10 @@ export interface BackgroundSettingsProps {
   onBrightnessChange: (value: number) => void;
   onSaturationChange: (value: number) => void;
   onChooseImage: (file: File) => void | Promise<void>;
+  onApplyCrop: (
+    crop: BackgroundCrop,
+    imageSize: { width: number; height: number },
+  ) => void | boolean | Promise<void | boolean>;
   onRemoveImage: () => void | Promise<void>;
   onReset: () => void;
   onClearError: () => void;
@@ -54,6 +66,24 @@ export interface BackgroundSettingsProps {
 
 /** default 时 App 走真实 Acrylic；预览用一个静态的中性近似（遮罩 55%、无模糊、无画面调节）。 */
 const DEFAULT_PREVIEW_DIM = 0.55;
+
+type CropCssVars = CSSProperties & {
+  '--bg-crop-x'?: string;
+  '--bg-crop-y'?: string;
+  '--bg-crop-w'?: string;
+  '--bg-crop-h'?: string;
+  '--bg-image-aspect'?: string;
+};
+
+function cropCssVars(rect: CropRect | null): CropCssVars {
+  if (rect === null) return {};
+  return {
+    '--bg-crop-x': String(rect.x),
+    '--bg-crop-y': String(rect.y),
+    '--bg-crop-w': String(rect.width),
+    '--bg-crop-h': String(rect.height),
+  };
+}
 
 type TuningKey = 'blur' | 'transparency' | 'dim' | 'brightness' | 'saturation';
 
@@ -94,6 +124,7 @@ function runSettled(action: () => void | Promise<void>): void {
 
 export function BackgroundSettings({
   settings,
+  crop,
   customImage,
   busy,
   error,
@@ -104,11 +135,15 @@ export function BackgroundSettings({
   onBrightnessChange,
   onSaturationChange,
   onChooseImage,
+  onApplyCrop,
   onRemoveImage,
   onReset,
   onClearError,
 }: BackgroundSettingsProps): ReactElement {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cropSectionRef = useRef<HTMLDivElement>(null);
+  const cropTriggerRef = useRef<HTMLButtonElement>(null);
+  const cropWasOpenRef = useRef(false);
   const uid = useId();
   const titleId = `${uid}-bg-title`;
   const blurId = `${uid}-bg-blur`;
@@ -119,6 +154,9 @@ export function BackgroundSettings({
   const sliderHintId = `${uid}-bg-slider-hint`;
   const uploadHintId = `${uid}-bg-upload-hint`;
   const fileInputId = `${uid}-bg-file`;
+  const cropEditorId = `${uid}-bg-crop-editor`;
+  const [cropEditorOpen, setCropEditorOpen] = useState(false);
+  const [previewMode, setPreviewMode] = useState<'large' | 'note'>('large');
 
   // 预览也做一次 data URL 校验：不把未经校验的字符串交给 CSS url() / img src。
   const safeCustomImage = useMemo(
@@ -139,6 +177,7 @@ export function BackgroundSettings({
     onClearError();
     if (choice === 'custom' && !hasCustomImage) {
       // 还没有图片：先选文件，不改 choice；选中与否由上层在图片保存成功后决定。
+      setCropEditorOpen(false);
       openFilePicker();
       return;
     }
@@ -148,19 +187,42 @@ export function BackgroundSettings({
   const handlePickImage = (): void => {
     if (busy) return;
     onClearError();
+    setCropEditorOpen(false);
     openFilePicker();
   };
 
   const handleRemoveImage = (): void => {
     if (busy) return;
     onClearError();
+    setCropEditorOpen(false);
     runSettled(() => onRemoveImage());
   };
 
   const handleReset = (): void => {
     if (busy) return;
     onClearError();
+    setCropEditorOpen(false);
     onReset();
+  };
+
+  const handleToggleCrop = (): void => {
+    if (busy || !hasCustomImage) return;
+    onClearError();
+    setCropEditorOpen((open) => !open);
+  };
+
+  const handleCropApply = async (
+    nextCrop: BackgroundCrop,
+    imageSize: { width: number; height: number },
+  ): Promise<boolean> => {
+    try {
+      const result = await onApplyCrop(nextCrop, imageSize);
+      if (result === false) return false;
+      setCropEditorOpen(false);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>): void => {
@@ -169,8 +231,30 @@ export function BackgroundSettings({
     event.currentTarget.value = '';
     if (busy || file === undefined) return;
     onClearError();
+    setCropEditorOpen(false);
     runSettled(() => onChooseImage(file));
   };
+
+  // 打开裁剪编辑器后把它滚进可视区域（设置表单内部可滚动）。
+  useEffect(() => {
+    if (!cropEditorOpen) return;
+    const node = cropSectionRef.current;
+    if (node !== null && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [cropEditorOpen]);
+
+  // 应用 / 取消 / 再次点「裁剪」关闭编辑器后，把键盘焦点还给触发按钮；
+  // 否则焦点随编辑器卸载落到 body，Tab 又会从页面开头开始。
+  useEffect(() => {
+    if (cropEditorOpen) {
+      cropWasOpenRef.current = true;
+      return;
+    }
+    if (!cropWasOpenRef.current) return;
+    cropWasOpenRef.current = false;
+    cropTriggerRef.current?.focus({ preventScroll: true });
+  }, [cropEditorOpen]);
 
   /** 滑杆共用：禁用时忽略；解析为 number 后先清错再回传。 */
   const applyRangeChange = (
@@ -203,12 +287,29 @@ export function BackgroundSettings({
     : settings.choice === 'custom'
       ? null
       : `bg-art--${settings.choice}`;
-  const previewCustomStyle = useMemo<CSSProperties | undefined>(() => {
+  const previewCropRect =
+    !usesDefaultPreview && settings.choice === 'custom' && safeCustomImage !== null
+      ? cropRectForMode(crop, previewMode, safeCustomImage.width, safeCustomImage.height)
+      : null;
+  const previewImageAspect =
+    safeCustomImage !== null &&
+    typeof safeCustomImage.width === 'number' &&
+    typeof safeCustomImage.height === 'number' &&
+    isValidImageSize(safeCustomImage.width, safeCustomImage.height)
+      ? safeCustomImage.width / safeCustomImage.height
+      : null;
+  const previewArtStyle = useMemo<CropCssVars | undefined>(() => {
     if (usesDefaultPreview || settings.choice !== 'custom' || safeCustomImage === null) {
       return undefined;
     }
-    return { backgroundImage: toCssUrl(safeCustomImage.dataUrl) };
-  }, [safeCustomImage, settings.choice, usesDefaultPreview]);
+    return {
+      backgroundImage: toCssUrl(safeCustomImage.dataUrl),
+      ...cropCssVars(previewCropRect),
+      ...(previewCropRect !== null && previewImageAspect !== null
+        ? { '--bg-image-aspect': String(previewImageAspect) }
+        : {}),
+    };
+  }, [safeCustomImage, settings.choice, usesDefaultPreview, previewCropRect, previewImageAspect]);
 
   const optionTitle = (choice: BackgroundChoice, label: string): string => {
     if (choice === 'default') return '使用默认材质（系统 Acrylic）';
@@ -312,15 +413,50 @@ export function BackgroundSettings({
 
       <div className="bg-settings__layout">
         <div className="bg-settings__col bg-settings__col--preview">
-          <div className="appearance-preview" aria-hidden="true">
-            <div className="app__backdrop" style={previewStyle}>
+          <div className="appearance-preview__modes" role="group" aria-label="预览窗口形态">
+            <button
+              type="button"
+              className={`appearance-preview__mode${
+                previewMode === 'large' ? ' appearance-preview__mode--active' : ''
+              }`}
+              aria-pressed={previewMode === 'large'}
+              aria-label="预览大窗形态"
+              onClick={() => setPreviewMode('large')}
+            >
+              大窗
+            </button>
+            <button
+              type="button"
+              className={`appearance-preview__mode${
+                previewMode === 'note' ? ' appearance-preview__mode--active' : ''
+              }`}
+              aria-pressed={previewMode === 'note'}
+              aria-label="预览便签形态"
+              onClick={() => setPreviewMode('note')}
+            >
+              便签
+            </button>
+          </div>
+          <div
+            className="appearance-preview"
+            data-preview-mode={previewMode}
+            aria-hidden="true"
+          >
+            <div
+              className="app__backdrop"
+              data-background={settings.choice}
+              data-mode={previewMode}
+              style={previewStyle}
+            >
               <div
-                className={
-                  previewArtClass === null
-                    ? 'app__backdrop__art'
-                    : `app__backdrop__art ${previewArtClass}`
-                }
-                style={previewCustomStyle}
+                className={`app__backdrop__art${
+                  previewArtClass === null ? '' : ` ${previewArtClass}`
+                }${previewCropRect !== null ? ' app__backdrop__art--cropped' : ''}${
+                  previewCropRect !== null && previewImageAspect !== null
+                    ? ' app__backdrop__art--aspect-fit'
+                    : ''
+                }`}
+                style={previewArtStyle}
               />
               <div className="app__backdrop__scrim" />
             </div>
@@ -428,6 +564,18 @@ export function BackgroundSettings({
               </span>
               <span className="bg-custom-file__actions">
                 <button
+                  ref={cropTriggerRef}
+                  type="button"
+                  className="btn btn--tiny bg-custom-file__crop"
+                  onClick={handleToggleCrop}
+                  disabled={busy}
+                  aria-expanded={cropEditorOpen}
+                  aria-controls={cropEditorId}
+                  title="自定义大窗裁剪与便签显示区域"
+                >
+                  裁剪
+                </button>
+                <button
                   type="button"
                   className="btn btn--tiny"
                   onClick={handlePickImage}
@@ -464,6 +612,18 @@ export function BackgroundSettings({
           </p>
         </div>
       </div>
+
+      {safeCustomImage !== null && cropEditorOpen ? (
+        <div className="bg-crop-host" id={cropEditorId} ref={cropSectionRef}>
+          <BackgroundCropEditor
+            image={safeCustomImage}
+            crop={crop}
+            busy={busy}
+            onApply={handleCropApply}
+            onCancel={() => setCropEditorOpen(false)}
+          />
+        </div>
+      ) : null}
 
       <div className="bg-tunings" role="group" aria-label="背景调节">
         {tunings.map((tuning) => (

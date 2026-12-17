@@ -27,6 +27,7 @@ src/
 │   ├── OfflineBanner.tsx
 │   ├── BackgroundBackdrop.tsx # 预设 / 自定义图片背景图层（默认材质不渲染）
 │   ├── BackgroundSettings.tsx # 设置面板内的“窗口背景”区域与实时预览
+│   ├── BackgroundCropEditor.tsx # 大窗裁剪 / 便签选区编辑器（拖拽、键盘、比例约束）
 │   ├── SettingsPanel.tsx
 │   ├── ErrorBoundary.tsx
 │   └── icons.tsx
@@ -53,7 +54,7 @@ src/
 参考 [Fluent 2](https://fluent2.microsoft.design/)、[Windows 材质指南](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/materials) 与 [Tauri 窗口定制](https://v2.tauri.app/learn/window-customization/)：
 
 - **材质**：窗口用 Windows Acrylic（Rust 侧 `set_effects`）；外形由 DWM 负责（`DWMWCP_ROUND` + 系统阴影，不使用窗口区域），CSS 外层不画圆角。WebView 背景透明，`.app` 只叠很薄的中性层（激活态约 0.22 不透明度）；系统背板在窗口非激活时会退化成纯色，因此用 `data-active` 做**失焦双态**，失焦切到更实的中性层而不是继续叠白。不要整窗高饱和渐变，也不要用不透明底色盖住 Acrylic。
-- **自定义背景**：默认材质仍直接透出 Acrylic；选择内置氛围或自定义图片时，由 `BackgroundBackdrop` 在 `.app` 内渲染独立背景层与主题自适应遮罩。背景不能盖住内容或拦截交互，也不能把默认材质的亚克力永久铺死；详见 §1.3。
+- **自定义背景**：默认材质仍直接透出 Acrylic；选择内置氛围或自定义图片时，由 `BackgroundBackdrop` 在 `.app` 内渲染独立背景层与主题自适应遮罩。自定义图片支持大窗裁剪与便签独立选区（保留“自动缩放”为可选），有裁剪时用双图层交叉过渡。背景不能盖住内容或拦截交互，也不能把默认材质的亚克力永久铺死；详见 §1.3。
 - **排版**：`Segoe UI Variable Text` 优先；正文 12–12.5px，辅助信息 10–11px，标题 12.5–13px；数字统一 `font-variant-numeric: tabular-nums`。不靠字号层级“喊话”，靠灰度与字重分层。
 - **间距与圆角**：4px 基线；窗口 14px、卡片 9px、控件 6px、胶囊 999px。行高 31–40px，标题栏 40px，状态条 31px，底部 25px。
 - **颜色**：中性层 + 单一强调色（Light `#0078D4`，Dark `#60CDFF`）；语义色只用于类型/状态（新增绿、修改琥珀、删除红、移动蓝），不允许只靠颜色传达含义。
@@ -71,15 +72,19 @@ src/
 - **检索**：`useFileSearch` 做 180ms 防抖并丢弃过期响应；结果只来自内存索引（路径/名称，不读内容）。`Ctrl+K` 聚焦，`Esc` 清空。引擎未运行时展示错误，不伪造结果。
 - **文件浏览**：`FileBrowser` 调 `browse_dir` 读取真实目录，面包屑 + 上一级 + 刷新；目录单击进入，文件双击打开。多根时点击面包屑根名循环切换根（暂用轻量切换，不额外占工具栏空间）。
 - **右键菜单**：`ContextMenu` 提供“打开 / 运行”（`open_path(action=open|run)`）、“在资源管理器中显示”（`reveal`）、“复制路径”。只在 large 模式启用；note 模式保持只读。所有路径由后端再次校验在根内，前端不拼 shell 命令。
-- **动效边界**：模式切换由 Rust 逐帧补间 200ms（不是整窗 CSS 缩放）；列表行、菜单用 120–560ms 的克制过渡；`prefers-reduced-motion` 下关闭 pulse、入场动画与尺寸补间（直接落位）。
+- **动效边界**：模式切换由 Rust 逐帧补间 200ms（不是整窗 CSS 缩放）；自定义裁剪图层的形态切换用 180ms 淡入配合（见 §1.3），不再用 JS 逐帧重排背景；列表行、菜单用 120–560ms 的克制过渡；`prefers-reduced-motion` 下关闭 pulse、入场动画、尺寸补间与背景交叉过渡（直接落位）。
 
 ### 1.3 自定义背景
 
 - **选项**：默认材质 + 4 套内置氛围（`mist` 晨雾、`aurora` 极光、`dusk` 暮色、`lake` 湖光）+ `custom` 自定义图片。默认材质不渲染 `BackgroundBackdrop`，继续使用 Rust Acrylic；其余选项在 `.app` 内渲染 `.app__backdrop`（`z-index: -1`，`.app` 需 `isolation: isolate`），由主题自适应遮罩辅助保证文字可读，透明度 100% 时整个背景层淡出为默认材质。
 - **可调参数**：模糊 `0–24px`（默认 0）、透明度 `0–100%`（默认 0；越高越透明，100 完全透出默认材质）、遮罩 `35–85%`（默认 55）、亮度 `50–150%`（默认 100）、饱和度 `0–200%`（默认 100）。值在读写时按各自闭区间四舍五入归一化，旧记录缺少的新字段补默认值。默认材质不使用这些参数，UI 禁用全部 5 个滑杆但保留已选值。`BackgroundBackdrop` 把透明度 / 亮度 / 饱和度换算为 `--bg-opacity = (100 - transparency) / 100`、`--bg-brightness = brightness / 100`、`--bg-saturation = saturation / 100`，与 `--bg-blur` / `--bg-dim` 一起驱动共享的 `.app__backdrop*` 样式。
-- **入口与生效**：设置抽屉顶部的“窗口背景”区域，预览右侧为选项和图片操作，下方为 5 个调节滑杆；修改即时预览并自动保存，独立于监控配置表单的“保存 / 取消”。“恢复默认”重置为默认材质及全部默认参数（0 / 0 / 55 / 100 / 100），但保留已上传图片；“移除图片”才真正删除 IndexedDB 记录，当前为 `custom` 时回退默认材质，否则保留原预设。
-- **图片约束**：单张 ≤ 8 MB；仅接受 JPG / JPEG / PNG / WebP / GIF / BMP，明确拒绝 SVG 与其它类型。除 MIME / 扩展名外，读取后还校验 PNG / JPEG / GIF / WebP / BMP 文件签名，改名伪装的 SVG 或损坏字节会被拒绝；合法图片读取为 `data:` URL 后存入 IndexedDB，不经过 Rust、不上传网络。图片读取 / 写入失败、记录损坏或 `custom` 但图片缺失时显式提示并回退默认材质（设置打开时在区域顶部展示，设置关闭时在 App 顶部错误条展示），不阻塞挂件主流程。
-- **持久化**：偏好（仅 `{version, choice, blur, transparency, dim, brightness, saturation}`）写 `localStorage` 键 `shareddir.widget.background`；图片写 IndexedDB 库 `shareddir-widget-background`、store `images`、key `custom`（记录 `{dataUrl, name}`）。`localStorage` 写失败只在本次会话生效并提示；`IndexedDB` 不可用时允许浏览预设，选图时报可读错误。它不进入 `ScanConfig`，不经过 `update_config`。
+- **自定义裁剪与便签选区**：`BackgroundCrop = { large: CropRect | null; noteMode: 'auto' | 'custom'; note: CropRect | null }`，`CropRect` 为相对原图宽高的归一化 `{x,y,width,height}`（0–1，越界夹回 / 退化的选区回退自动）。最小尺寸只约束**较长归一化边** ≥ 0.05（`MIN_CROP_SPAN`）：极端宽高比图片（如 4000×200 全景）按窗口比例得到的合法选区短轴必然更小，不能因此判成退化；缩放 / 框选与归一化使用同一规则。`large=null` 表示整图 CSS `cover`（原行为）；`noteMode='auto'` 保留原来的自动缩小画面：没有大窗裁剪时仍是整图 `cover`，有大窗裁剪时取大窗选区在便签比例内的居中 `cover` 作为便签取景（需要图片像素尺寸，来自 `<img>` 的 `naturalWidth/naturalHeight`）。`noteMode='custom'` 时使用 `note` 选区。编辑时选区锁定目标窗口宽高比（大窗 760:560、便签 340:430），不拉伸图片。`normalizeBackgroundCrop` 对不可信输入整体归一化并在 `custom` 缺合法 `note` 时回退 `auto`。
+- **裁剪入口与交互**：只有已有自定义图片时才显示“裁剪”按钮；点击后在设置表单内展开 `BackgroundCropEditor`。顶部可切“大窗 760×560 / 便签 340×430”；大窗可直接拖拽；便签侧用单选“自动缩放（原行为）/ 自定义选区”，选自动时选区只读虚线显示，选自定义后可编辑。选区框内拖动平移，8 个边缘 / 角手柄缩放，在图片空白处拖动直接框选新区域；选区上方向键移动 1%（Shift 2%），Shift + 方向键缩放（向左 / 上缩小，向右 / 下放大）。编辑为本地草稿，只有「应用裁剪」才经 `onApplyCrop` 保存（并带上 `<img>` 量到的像素尺寸），「恢复自动取景」按当前目标清掉自定义（大窗 → `large:null`，便签 → `noteMode:'auto'` 并清 `note`）；「取消」丢弃草稿。离开 / 更换图片 / 移除图片 / 恢复默认会关闭编辑器；换图、移除图片、恢复默认都会把裁剪重置为默认全部自动。
+- **入口与生效**：设置抽屉顶部的“窗口背景”区域，预览右侧为选项和图片操作，下方为 5 个调节滑杆；修改即时预览并自动保存，独立于监控配置表单的“保存 / 取消”。“恢复默认”重置为默认材质及全部默认参数（0 / 0 / 55 / 100 / 100）并清空裁剪（保留已上传图片）；“移除图片”才真正删除 IndexedDB 记录，当前为 `custom` 时回退默认材质，否则保留原预设。预览上方可切换“大窗 / 便签”形态，预览框宽高比随形态变化（760:560 / 340:430），并按当前形态渲染对应裁剪选区，这样便签自定义区域在设置里也能准确预览。
+- **图片约束**：单张 ≤ 8 MB；仅接受 JPG / JPEG / PNG / WebP / GIF / BMP，明确拒绝 SVG 与其它类型。除 MIME / 扩展名外，读取后还校验 PNG / JPEG / GIF / WebP / BMP 文件签名，改名伪装的 SVG 或损坏字节会被拒绝；合法图片读取为 `data:` URL 后存入 IndexedDB，不经过 Rust、不上传网络。裁剪编辑器在 `<img>` `onLoad` 时记录 `naturalWidth / naturalHeight` 并在应用裁剪时随图片记录保存（`width` / `height` 为可选正整数、≤ 1,000,000，旧记录可缺省）；缺尺寸时便签自动取景回退整图 `cover`，不崩溃。图片读取 / 写入失败、记录损坏或 `custom` 但图片缺失时显式提示并回退默认材质（设置打开时在区域顶部展示，设置关闭时在 App 顶部错误条展示），不阻塞挂件主流程。
+- **持久化**：偏好（仅 `{version, choice, blur, transparency, dim, brightness, saturation}`）写 `localStorage` 键 `shareddir.widget.background`；裁剪写独立键 `shareddir.widget.background.crop`（只含 `large / noteMode / note`，解析归一化、损坏回退默认）；图片写 IndexedDB 库 `shareddir-widget-background`、store `images`、key `custom`（记录 `{dataUrl, name, width?, height?}`）。`localStorage` 写失败只在本次会话生效并提示；`IndexedDB` 不可用时允许浏览预设，选图时报可读错误。它不进入 `ScanConfig`，不经过 `update_config`。
+- **裁剪渲染与流畅过渡**：无裁剪时仍走原来的单图层 CSS `cover`（模式切换时浏览器逐帧重算，保持原来自动缩小的观感）。有裁剪时 `BackgroundBackdrop` 渲染两张同源图层（`data-crop-layer='large' | 'note'`）并由 `data-mode` 控制：当前图层 `z-index:1` 用 180ms 淡入覆盖仍保持不透明的旧图层，180ms 后才隐藏旧层——避免对称交叉淡入淡出造成两层同时半透明、透出底色的闪暗。裁剪层的 `background-size` / `background-position` 用 `cqw / cqh` 容器单位与归一化选区计算（`.app__backdrop` 是 `container-type: size` 的尺寸容器），所以 200ms 窗口尺寸补间期间由 CSS 每帧重算，不用 JS 逐帧写样式；非激活图层 `visibility: hidden` 不参与栅格化。记录里有图片 `width/height` 时（`--bg-image-aspect` + `app__backdrop__art--aspect-fit`），窗口被手动拖成非标准宽高比也按选区中心等比 `cover`（`Sx = max(W / w, H × imageAspect / h)`），不拉伸；标准窗口比例下两条分支相等，与精确选区映射一致。选区贴到图片边缘时没有更多像素可溢出，模糊由透明底自然过渡。`prefers-reduced-motion` 下关闭所有图层过渡和设置区入场动画。
+- **裁剪可访问性**：目标切换用带 `aria-pressed` 的按钮；便签方式是原生单选框；选区框 `role="group"`、可聚焦并带中文 `aria-label` / 提示说明，键盘可移动与缩放；手柄仅鼠标增强（`aria-hidden`），键盘路径不依赖手柄；另有读数文案展示左 / 上 / 宽 / 高百分比；图片解码失败显示 `role="alert"` 并禁用应用。
 - **预览与安全**：设置面板会在区域左侧展示与真实窗口相同结构的小预览（含 5 个自定义参数与示例文字；透明到 100% 时露出默认材质近似），因为打开设置会遮住整窗；只把严格校验过的图片 `data:` URL 拼入 CSS / `src`，禁止 `dangerouslySetInnerHTML`。文件名仅作文本展示并清洗 / 限长。沿用现有 CSP（`img-src 'self' data:`、`style-src 'self' 'unsafe-inline'`），不新增 capability、`fs` / `shell` 权限、asset protocol 或远程资源。
 - **可访问性**：背景选项为带 `aria-pressed` 的按钮，选中态同时用描边与对勾表达；文件输入有可访问标签；滑杆为原生 range、键盘可调并显示当前数值；错误使用 `role="alert"`，保存中状态为 `aria-live="polite"`；`prefers-reduced-motion` 下不新增持续动画。
 
@@ -224,6 +229,6 @@ useEffect(() => {
 - reducer 表驱动：added/modified/removed/moved/batch/recovered/status、上限裁剪、未知事件。
 - StrictMode 双挂载测试：只 start 一次、只注册一个有效监听、卸载后不再 dispatch。
 - SettingsPanel：校验失败提示、保存调用序列、roots 变化触发重启流程。
-- 背景：`background.ts` 覆盖归一化（含透明度 / 亮度 / 饱和度与旧记录迁移）/ 损坏数据回退 / 文件类型与大小校验 / data URL / IndexedDB 语义；`useBackground` 覆盖恢复、自动保存、上传失败、移除回退与存储失败提示；`BackgroundBackdrop` 覆盖默认材质不渲染、预设变量、透明度淡出与非法 data URL 拒绝；`BackgroundSettings` 覆盖选项、文件选择、5 个滑杆、移除与错误状态。
+- 背景：`background.ts` 覆盖归一化（含透明度 / 亮度 / 饱和度与旧记录迁移）/ 损坏数据回退 / 文件类型与大小校验 / data URL / IndexedDB 语义；裁剪纯函数覆盖归一化、比例约束、移动 / 八向缩放 / 拖拽框选、便签 auto 取景换算、localStorage 往返与坏数据回退。`useBackground` 覆盖恢复、自动保存、上传失败、移除回退与存储失败提示，以及 `applyCrop` 的尺寸写入、换图 / 重置联动与裁剪错误提示；`BackgroundBackdrop` 覆盖默认材质不渲染、预设变量、透明度淡出、非法 data URL 拒绝、单 / 双图层结构、大窗 / 便签取景与 `data-mode` 切换；`BackgroundSettings` 覆盖选项、文件选择、5 个滑杆、移除与错误状态、裁剪入口 / 应用失败保持、预览形态切换；`BackgroundCropEditor` 覆盖目标切换、auto / custom、键盘、指针平移 / 缩放 / 框选、重置、应用 / 取消、`onLoad` 尺寸与解码失败。
 - TitleBar：置顶/非置顶标签切换、最小化与关闭回调、状态文案。
 - 事件契约 fixture 与 Rust 端序列化结果保持一致（可用快照测试防漂移）。

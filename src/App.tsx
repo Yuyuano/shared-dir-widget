@@ -187,6 +187,8 @@ export default function App() {
           dim={background.settings.dim}
           brightness={background.settings.brightness}
           saturation={background.settings.saturation}
+          crop={background.crop}
+          mode={mode}
         />
         <div className="app__accent" aria-hidden="true" />
         <TitleBar

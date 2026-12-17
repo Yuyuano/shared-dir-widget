@@ -2,8 +2,9 @@
  * 自定义窗口背景：预设模型、图片校验、设置归一化与本地持久化。
  *
  * 存储分两层：
- * - localStorage 只保存元数据
- *   `{ version, choice, blur, transparency, dim, brightness, saturation }`，内容损坏或不可用时回退默认值；
+ * - localStorage 保存外观元数据
+ *   `{ version, choice, blur, transparency, dim, brightness, saturation }` 与独立的裁剪选区
+ *   （`shareddir.widget.background.crop`），内容损坏或不可用时回退默认值；
  * - IndexedDB 单独保存自定义图片的 data URL（固定 key = `custom`），避免 8 MB 图片撑爆 localStorage。
  *
  * 模块不发起任何网络请求，不记录图片数据与文件名；所有持久化读出的内容都视为不可信输入，
@@ -47,6 +48,7 @@ export const BACKGROUND_SATURATION_MIN = 0;
 export const BACKGROUND_SATURATION_MAX = 200;
 export const BACKGROUND_SATURATION_DEFAULT = 100;
 export const BACKGROUND_SETTINGS_KEY = 'shareddir.widget.background';
+export const BACKGROUND_CROP_KEY = 'shareddir.widget.background.crop';
 export const BACKGROUND_IMAGE_DB_NAME = 'shareddir-widget-background';
 export const BACKGROUND_IMAGE_STORE_NAME = 'images';
 export const BACKGROUND_IMAGE_KEY = 'custom';
@@ -56,6 +58,55 @@ export const MAX_BACKGROUND_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
 export const MAX_BACKGROUND_DATA_URL_LENGTH = 12 * 1024 * 1024;
 /** IndexedDB 数据库版本；库结构或 key 变更时递增。 */
 export const BACKGROUND_IMAGE_DB_VERSION = 1;
+
+/**
+ * 裁剪选区的坐标系：相对原始图片宽高归一化（0–1），与窗口尺寸无关。
+ * 大窗与便签各有独立选区；`large === null` 表示整图自动 cover（旧行为）。
+ * `noteMode === 'auto'` 保留原来的自动缩小画面；`custom` 时使用 `note` 选区。
+ */
+export interface CropRect {
+  /** 左边缘（0–1，相对图片宽度） */
+  x: number;
+  /** 上边缘（0–1，相对图片高度） */
+  y: number;
+  /** 选区宽度（0–1，相对图片宽度） */
+  width: number;
+  /** 选区高度（0–1，相对图片高度） */
+  height: number;
+}
+
+export type CropTarget = 'large' | 'note';
+export type NoteCropMode = 'auto' | 'custom';
+
+export interface BackgroundCrop {
+  /** 大窗裁剪；null 表示整图自动铺满（cover，居中）。 */
+  large: CropRect | null;
+  /** 便签显示方式：auto = 原来自动缩小画面；custom = 使用 note 选区。 */
+  noteMode: NoteCropMode;
+  /** 便签选区；noteMode 为 auto 时保留但不参与显示。 */
+  note: CropRect | null;
+}
+
+export const DEFAULT_BACKGROUND_CROP: BackgroundCrop = {
+  large: null,
+  noteMode: 'auto',
+  note: null,
+};
+
+/** 两种窗口形态的逻辑尺寸比（与 Rust `WindowMode::size()` 的 760×560 / 340×430 保持一致）。 */
+export const CROP_TARGET_ASPECT: Readonly<Record<CropTarget, number>> = {
+  large: 760 / 560,
+  note: 340 / 430,
+};
+
+/**
+ * 归一化选区“较长一边”的最小跨度；拖动或键盘缩放不会把选区缩成不可操作的点。
+ * 不能要求两个归一化轴都 ≥ 该值：极端宽高比图片（如 4000×200 全景）上按窗口比例
+ * 得到的合法选区，其短轴归一化值必然小于 0.05。因此只约束 max(width, height)。
+ */
+export const MIN_CROP_SPAN = 0.05;
+
+export type CropHandle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
 export interface BackgroundSettings {
   version: 1;
@@ -83,6 +134,9 @@ export const DEFAULT_BACKGROUND_SETTINGS: BackgroundSettings = {
 export interface StoredBackgroundImage {
   dataUrl: string;
   name: string;
+  /** 原始图片像素尺寸（来自 `<img>` 的 naturalWidth/naturalHeight），用于裁剪比例换算；旧记录可缺省。 */
+  width?: number;
+  height?: number;
 }
 
 const FALLBACK_IMAGE_NAME = '自定义背景';
@@ -193,6 +247,76 @@ export function normalizeBackgroundSettings(value: unknown): BackgroundSettings 
       BACKGROUND_SATURATION_DEFAULT,
     ),
   };
+}
+
+function roundCropNumber(value: number): number {
+  return Math.round(value * 100_000) / 100_000;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * 归一化单个裁剪选区：四项必须是有限数字，宽高为正；越界时夹回图片范围（0–1）。
+ * 夹取后宽或高非正、或较长一边仍小于 `MIN_CROP_SPAN` 的退化选区视为无效
+ * （返回 null → 回退自动布局）。不要求两轴都达到下限，否则极端宽高比图片的
+ * 合法窗口比例选区会被误判。
+ */
+export function normalizeCropRect(value: unknown): CropRect | null {
+  if (!isPlainRecord(value)) return null;
+  const { x, y, width, height } = value;
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+
+  let nx = roundCropNumber(clampNumber(x, 0, 1));
+  let ny = roundCropNumber(clampNumber(y, 0, 1));
+  let nw = roundCropNumber(Math.min(width, 1 - nx));
+  let nh = roundCropNumber(Math.min(height, 1 - ny));
+  // 四舍五入可能把边缘推出 1，再夹一次。
+  nw = Math.min(nw, roundCropNumber(1 - nx));
+  nh = Math.min(nh, roundCropNumber(1 - ny));
+  if (nw <= 0 || nh <= 0 || Math.max(nw, nh) < MIN_CROP_SPAN) return null;
+  return { x: nx, y: ny, width: nw, height: nh };
+}
+
+/**
+ * 归一化裁剪偏好：无效的 large/note 选区回退 null；
+ * `custom` 但缺少合法 note 选区时回退 `auto`（不会让便签出现空白取景）。
+ */
+export function normalizeBackgroundCrop(value: unknown): BackgroundCrop {
+  const source: UnknownRecord = isPlainRecord(value) ? value : {};
+  const large = normalizeCropRect(source.large);
+  const note = normalizeCropRect(source.note);
+  const noteMode: NoteCropMode = source.noteMode === 'custom' && note !== null ? 'custom' : 'auto';
+  return { large, noteMode, note };
+}
+
+/** 解析 localStorage 里的裁剪原文；空值、非法 JSON、非法结构回退默认（整图自动缩放）。 */
+export function parseBackgroundCrop(raw: string | null): BackgroundCrop {
+  if (typeof raw !== 'string' || raw.trim() === '') return normalizeBackgroundCrop(DEFAULT_BACKGROUND_CROP);
+  try {
+    return normalizeBackgroundCrop(JSON.parse(raw) as unknown);
+  } catch {
+    return normalizeBackgroundCrop(DEFAULT_BACKGROUND_CROP);
+  }
+}
+
+/** 序列化前先归一化，只写入 large / noteMode / note 三个字段。 */
+export function serializeBackgroundCrop(crop: BackgroundCrop): string {
+  return JSON.stringify(normalizeBackgroundCrop(crop));
 }
 
 /** 解析 localStorage 原文；空值、非法 JSON、非对象一律回退默认设置，不抛出。 */
@@ -491,6 +615,285 @@ export function saveBackgroundSettings(settings: BackgroundSettings): boolean {
   }
 }
 
+/** 读取裁剪偏好；缺省、损坏或 localStorage 不可用时回退整图自动缩放。 */
+export function loadBackgroundCrop(): BackgroundCrop {
+  try {
+    const storage = getLocalStorage();
+    if (storage === null) return normalizeBackgroundCrop(DEFAULT_BACKGROUND_CROP);
+    return parseBackgroundCrop(storage.getItem(BACKGROUND_CROP_KEY));
+  } catch {
+    return normalizeBackgroundCrop(DEFAULT_BACKGROUND_CROP);
+  }
+}
+
+/** 归一化后写入 localStorage；不可用或 setItem 抛错时返回 false。 */
+export function saveBackgroundCrop(crop: BackgroundCrop): boolean {
+  try {
+    const storage = getLocalStorage();
+    if (storage === null) return false;
+    storage.setItem(BACKGROUND_CROP_KEY, serializeBackgroundCrop(crop));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 裁剪几何（纯函数）
+// ---------------------------------------------------------------------------
+
+/** 图片像素尺寸是否可用于裁剪比例换算。 */
+export function isValidImageSize(width: unknown, height: unknown): boolean {
+  return (
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0
+  );
+}
+
+function tidyCropRect(rect: CropRect): CropRect {
+  const x = roundCropNumber(clampNumber(rect.x, 0, 1));
+  const y = roundCropNumber(clampNumber(rect.y, 0, 1));
+  return {
+    x,
+    y,
+    width: roundCropNumber(Math.min(Math.max(rect.width, 0), 1 - x)),
+    height: roundCropNumber(Math.min(Math.max(rect.height, 0), 1 - y)),
+  };
+}
+
+/**
+ * 整图按目标宽高比居中 `cover` 的选区。旧行为（未裁剪）在便签里就是
+ * 这张图对应便签宽高比的居中区域；返回 null 表示参数非法（调用方回退 CSS cover）。
+ */
+export function cropRectForCover(
+  imageWidth: number,
+  imageHeight: number,
+  targetAspect: number,
+): CropRect | null {
+  if (!isValidImageSize(imageWidth, imageHeight)) return null;
+  if (!(targetAspect > 0 && Number.isFinite(targetAspect))) return null;
+  const imageAspect = imageWidth / imageHeight;
+  let width = 1;
+  let height = 1;
+  if (imageAspect > targetAspect) {
+    height = 1;
+    width = targetAspect / imageAspect;
+  } else {
+    width = 1;
+    height = imageAspect / targetAspect;
+  }
+  return tidyCropRect({ x: (1 - width) / 2, y: (1 - height) / 2, width, height });
+}
+
+/**
+ * 在已有选区内做居中 `cover`：保留完整的一边，另一边按目标比例收缩并居中。
+ * 用于「便签：自动缩放」——沿用大窗裁剪后的画面，自动缩放到便签窗口比例。
+ */
+export function coverCropRectWithin(
+  rect: CropRect,
+  imageWidth: number,
+  imageHeight: number,
+  targetAspect: number,
+): CropRect | null {
+  if (!isValidImageSize(imageWidth, imageHeight)) return null;
+  if (!(targetAspect > 0 && Number.isFinite(targetAspect))) return null;
+  if (!(rect.width > 0 && rect.height > 0)) return null;
+  const normalizedAspect = targetAspect / (imageWidth / imageHeight);
+  let width: number;
+  let height: number;
+  if (rect.width / rect.height > normalizedAspect) {
+    height = rect.height;
+    width = height * normalizedAspect;
+  } else {
+    width = rect.width;
+    height = width / normalizedAspect;
+  }
+  return tidyCropRect({
+    x: rect.x + (rect.width - width) / 2,
+    y: rect.y + (rect.height - height) / 2,
+    width,
+    height,
+  });
+}
+
+/** 平移选区（dx / dy 为图片归一化坐标增量），自动夹在图片范围内。 */
+export function moveCropRect(rect: CropRect, dx: number, dy: number): CropRect {
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+  return tidyCropRect({
+    ...rect,
+    x: clampNumber(rect.x + safeDx, 0, Math.max(0, 1 - rect.width)),
+    y: clampNumber(rect.y + safeDy, 0, Math.max(0, 1 - rect.height)),
+  });
+}
+
+/**
+ * 拖动边缘 / 角点缩放选区。保持目标宽高比（不拉伸图片）、不小于最小尺寸、不越出图片。
+ * dx / dy 是图片归一化坐标增量：向右/向下为正。
+ */
+export function resizeCropRect(
+  rect: CropRect,
+  handle: CropHandle,
+  dx: number,
+  dy: number,
+  imageWidth: number,
+  imageHeight: number,
+  targetAspect: number,
+): CropRect {
+  if (
+    !isValidImageSize(imageWidth, imageHeight) ||
+    !(targetAspect > 0 && Number.isFinite(targetAspect))
+  ) {
+    return { ...rect };
+  }
+  const normalizedAspect = targetAspect / (imageWidth / imageHeight);
+  if (!(normalizedAspect > 0)) return { ...rect };
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+  // 只约束较长归一化边 ≥ MIN_CROP_SPAN，兼容极端宽高比图片。
+  const minHeight = Math.min(MIN_CROP_SPAN, MIN_CROP_SPAN / normalizedAspect);
+  const minWidth = minHeight * normalizedAspect;
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  const centerX = rect.x + rect.width / 2;
+  const centerY = rect.y + rect.height / 2;
+
+  const fromCorner = (
+    anchorX: number,
+    anchorY: number,
+    availWidth: number,
+    availHeight: number,
+    corner: 'se' | 'sw' | 'ne' | 'nw',
+  ): CropRect => {
+    const horizontalDelta = corner === 'se' || corner === 'ne' ? safeDx : -safeDx;
+    const verticalDelta = (corner === 'se' || corner === 'sw' ? safeDy : -safeDy) * normalizedAspect;
+    const delta =
+      Math.abs(horizontalDelta) >= Math.abs(verticalDelta) ? horizontalDelta : verticalDelta;
+    const maxWidth = Math.min(availWidth, availHeight * normalizedAspect);
+    const width = clampNumber(rect.width + delta, minWidth, maxWidth);
+    const height = width / normalizedAspect;
+    return tidyCropRect({
+      x: corner === 'sw' || corner === 'nw' ? anchorX - width : anchorX,
+      y: corner === 'ne' || corner === 'nw' ? anchorY - height : anchorY,
+      width,
+      height,
+    });
+  };
+
+  switch (handle) {
+    case 'e':
+    case 'w': {
+      const maxWidth = handle === 'e' ? 1 - rect.x : right;
+      const delta = handle === 'e' ? safeDx : -safeDx;
+      let width = clampNumber(rect.width + delta, minWidth, maxWidth);
+      let height = width / normalizedAspect;
+      const maxHeight = 2 * Math.min(centerY, 1 - centerY);
+      if (height > maxHeight) {
+        height = Math.max(minHeight, maxHeight);
+        width = height * normalizedAspect;
+      }
+      const x = handle === 'e' ? rect.x : right - width;
+      return tidyCropRect({ x, y: centerY - height / 2, width, height });
+    }
+    case 's':
+    case 'n': {
+      const maxHeight = handle === 's' ? 1 - rect.y : bottom;
+      const delta = handle === 's' ? safeDy : -safeDy;
+      let height = clampNumber(rect.height + delta, minHeight, maxHeight);
+      let width = height * normalizedAspect;
+      const maxWidth = 2 * Math.min(centerX, 1 - centerX);
+      if (width > maxWidth) {
+        width = Math.max(minWidth, maxWidth);
+        height = width / normalizedAspect;
+      }
+      const y = handle === 's' ? rect.y : bottom - height;
+      return tidyCropRect({ x: centerX - width / 2, y, width, height });
+    }
+    case 'se':
+      return fromCorner(rect.x, rect.y, 1 - rect.x, 1 - rect.y, 'se');
+    case 'sw':
+      return fromCorner(right, rect.y, right, 1 - rect.y, 'sw');
+    case 'ne':
+      return fromCorner(rect.x, bottom, 1 - rect.x, bottom, 'ne');
+    case 'nw':
+      return fromCorner(right, bottom, right, bottom, 'nw');
+    default:
+      return { ...rect };
+  }
+}
+
+/**
+ * 以「在图片上拖出一个矩形」的方式得到目标宽高比的选区：
+ * 结果完全落在拖拽框内、居中，宽高比锁定到窗口比例；过长边小于最小尺寸返回 null。
+ */
+export function cropRectFromDrag(
+  start: { x: number; y: number },
+  end: { x: number; y: number },
+  imageWidth: number,
+  imageHeight: number,
+  targetAspect: number,
+): CropRect | null {
+  if (!isValidImageSize(imageWidth, imageHeight)) return null;
+  if (!(targetAspect > 0 && Number.isFinite(targetAspect))) return null;
+  const sx = clampNumber(Number.isFinite(start.x) ? start.x : 0, 0, 1);
+  const sy = clampNumber(Number.isFinite(start.y) ? start.y : 0, 0, 1);
+  const ex = clampNumber(Number.isFinite(end.x) ? end.x : 0, 0, 1);
+  const ey = clampNumber(Number.isFinite(end.y) ? end.y : 0, 0, 1);
+  const dragWidth = Math.abs(ex - sx);
+  const dragHeight = Math.abs(ey - sy);
+  if (dragWidth <= 0 || dragHeight <= 0) return null;
+  const normalizedAspect = targetAspect / (imageWidth / imageHeight);
+  let width: number;
+  let height: number;
+  if (dragWidth / dragHeight > normalizedAspect) {
+    height = dragHeight;
+    width = height * normalizedAspect;
+  } else {
+    width = dragWidth;
+    height = width / normalizedAspect;
+  }
+  if (width <= 0 || height <= 0 || Math.max(width, height) < MIN_CROP_SPAN) return null;
+  const centerX = (sx + ex) / 2;
+  const centerY = (sy + ey) / 2;
+  return tidyCropRect({
+    x: centerX - width / 2,
+    y: centerY - height / 2,
+    width,
+    height,
+  });
+}
+
+/**
+ * 某个窗口形态实际使用的裁剪选区：
+ * - large：crop.large；null = 整图自动 cover（旧行为）。
+ * - note + custom：crop.note。
+ * - note + auto：保留原来自动行为。没有大窗裁剪时返回 null（交给 CSS cover 整图）；
+ *   有大窗裁剪时取其中的居中 cover（需要图片像素尺寸换算宽高比，缺尺寸回退整图 cover）。
+ */
+export function cropRectForMode(
+  crop: BackgroundCrop | null | undefined,
+  target: CropTarget,
+  imageWidth?: number | null,
+  imageHeight?: number | null,
+): CropRect | null {
+  const normalized = normalizeBackgroundCrop(crop);
+  if (target === 'large') return normalized.large;
+  if (normalized.noteMode === 'custom') return normalized.note;
+  if (normalized.large === null) return null;
+  if (
+    typeof imageWidth !== 'number' ||
+    typeof imageHeight !== 'number' ||
+    !isValidImageSize(imageWidth, imageHeight)
+  ) {
+    return null;
+  }
+  return coverCropRectWithin(normalized.large, imageWidth, imageHeight, CROP_TARGET_ASPECT.note);
+}
+
 // ---------------------------------------------------------------------------
 // IndexedDB 图片存储
 // ---------------------------------------------------------------------------
@@ -654,10 +1057,24 @@ function performImageTransaction<T>(
 /** 校验从 IndexedDB 读出的记录；缺失、结构损坏或 dataUrl 不合法的记录一律视为 null。 */
 function parseStoredBackgroundImage(value: unknown): StoredBackgroundImage | null {
   if (!isPlainRecord(value)) return null;
-  const { dataUrl, name } = value;
+  const { dataUrl, name, width, height } = value;
   if (!isBackgroundDataUrl(dataUrl)) return null;
   if (typeof name !== 'string') return null;
-  return { dataUrl, name: sanitizeImageName(name) };
+  const image: StoredBackgroundImage = { dataUrl, name: sanitizeImageName(name) };
+  if (
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
+    width > 0 &&
+    height > 0 &&
+    width <= 1_000_000 &&
+    height <= 1_000_000
+  ) {
+    image.width = width;
+    image.height = height;
+  }
+  return image;
 }
 
 /**
@@ -686,6 +1103,22 @@ export function saveBackgroundImage(image: StoredBackgroundImage): Promise<void>
   if (!isBackgroundDataUrl(dataUrl)) return Promise.reject(new Error(IMAGE_INVALID_MESSAGE));
   const rawName: unknown = isPlainRecord(recordSource) ? recordSource.name : undefined;
   const record: StoredBackgroundImage = { dataUrl, name: sanitizeImageName(rawName) };
+  if (isPlainRecord(recordSource)) {
+    const { width, height } = recordSource;
+    if (
+      typeof width === 'number' &&
+      typeof height === 'number' &&
+      Number.isInteger(width) &&
+      Number.isInteger(height) &&
+      width > 0 &&
+      height > 0 &&
+      width <= 1_000_000 &&
+      height <= 1_000_000
+    ) {
+      record.width = width;
+      record.height = height;
+    }
+  }
 
   if (getIndexedDbFactory() === null) return Promise.reject(new Error(IMAGE_SAVE_UNSUPPORTED_MESSAGE));
 

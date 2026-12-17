@@ -192,6 +192,7 @@ export function SettingsPanel({
       >
         <BackgroundSettings
           settings={background.settings}
+          crop={background.crop}
           customImage={background.customImage}
           busy={background.busy}
           error={background.error}
@@ -204,6 +205,7 @@ export function SettingsPanel({
           onChooseImage={(file) => {
             void background.applyImageFile(file);
           }}
+          onApplyCrop={background.applyCrop}
           onRemoveImage={background.removeImage}
           onReset={background.reset}
           onClearError={background.clearError}
