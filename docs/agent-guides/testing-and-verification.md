@@ -32,7 +32,7 @@
 - **合并**：emit 合并表逐格、200/201 边界、20 万累计、环形缓冲上限。
 - **配置**：默认值、缺字段、未知字段、越界、损坏文件恢复、roots 嵌套拒绝。
 - **前端 reducer**：事件归组、上限裁剪、recovered 分组、未知事件、StrictMode 双挂载只启动一次。
-- **前端组件/hook**：RecentPanel 今日计数、空状态、最近 5 条与点击/右键回调；ChangeTimeline 入场动画（首次不播、新增播一次、单批 > 8 条不播）；TitleBar 模式切换、置顶、最小化/关闭回调；StatusBar compact 隐藏操作；useFileSearch 防抖与过期响应丢弃（手动/后续补测）；文件浏览与右键菜单需真实 Tauri 壳手工验收。
+- **前端组件/hook**：RecentPanel 今日计数、空状态、最近 5 条与点击/右键回调；ChangeTimeline 入场动画（首次不播、新增播一次、单批 > 8 条不播）；TitleBar 模式切换、置顶、最小化/关闭回调；StatusBar compact 隐藏操作；useFileSearch 防抖与过期响应丢弃（手动/后续补测）；背景模型 / 存储 / hook 与背景设置 UI 覆盖归一化（含透明度 / 亮度 / 饱和度）、5 个滑杆、上传失败、移除回退、非法 data URL 拒绝；文件浏览与右键菜单需真实 Tauri 壳手工验收。
 
 ## 4. 集成测试（本地 NTFS）
 

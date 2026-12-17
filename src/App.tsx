@@ -14,6 +14,7 @@ import {
   type MouseEvent,
 } from 'react';
 import { ChangeTimeline } from './components/ChangeTimeline';
+import { BackgroundBackdrop } from './components/BackgroundBackdrop';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { FileBrowser } from './components/FileBrowser';
 import { RecentPanel } from './components/RecentPanel';
@@ -23,6 +24,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
 import { useFileSearch } from './hooks/useFileSearch';
+import { useBackground } from './hooks/useBackground';
 import { useScanEvents } from './hooks/useScanEvents';
 import { useWindowChrome } from './hooks/useWindowChrome';
 import { useWindowFocus } from './hooks/useWindowFocus';
@@ -42,6 +44,7 @@ interface MenuTarget {
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const { config, listening, setConfig } = useScanEvents(dispatch);
+  const background = useBackground();
   const chrome = useWindowChrome();
   const { mode, setMode, toggleMode, resizing } = useWindowMode();
   const active = useWindowFocus();
@@ -174,7 +177,17 @@ export default function App() {
         className={`app app--${mode}${state.status === 'offline' ? ' app--offline' : ''}`}
         data-active={active ? 'true' : 'false'}
         data-resizing={resizing ? 'true' : 'false'}
+        data-background={background.settings.choice}
       >
+        <BackgroundBackdrop
+          choice={background.settings.choice}
+          image={background.customImage}
+          blur={background.settings.blur}
+          transparency={background.settings.transparency}
+          dim={background.settings.dim}
+          brightness={background.settings.brightness}
+          saturation={background.settings.saturation}
+        />
         <div className="app__accent" aria-hidden="true" />
         <TitleBar
           status={state.status}
@@ -207,6 +220,15 @@ export default function App() {
               className="btn btn--sm"
               onClick={() => dispatch({ type: 'clear-error' })}
             >
+              知道了
+            </button>
+          </div>
+        ) : null}
+
+        {!settingsOpen && background.error !== null ? (
+          <div className="error-bar" role="alert">
+            <span className="error-bar__text">{background.error}</span>
+            <button type="button" className="btn btn--sm" onClick={background.clearError}>
               知道了
             </button>
           </div>
@@ -332,6 +354,7 @@ export default function App() {
           >
             <SettingsPanel
               config={config}
+              background={background}
               onClose={handleCloseSettings}
               onSaved={handleSaved}
               onError={handleError}

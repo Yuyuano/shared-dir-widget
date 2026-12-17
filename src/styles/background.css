@@ -1,0 +1,759 @@
+/* ============================================================
+   窗口背景 · 设置面板区域 + App 根节点背景层
+   ------------------------------------------------------------
+   - 仅新增本文件；颜色 token 继续沿用 global.css（--text / --accent 等）
+   - App 与设置预览共用 `.app__backdrop` 三层结构：
+       .app__backdrop__art    渐变（.bg-art--*）或自定义图片
+       .app__backdrop__scrim  主题自适应遮罩（--bg-dim）
+       .app__backdrop__art    filter: blur(--bg-blur) brightness(--bg-brightness) saturate(--bg-saturation)
+       .app__backdrop         opacity: var(--bg-opacity)（透明度越高越淡，透出默认材质）
+   - 浅色主题：低饱和浅色雾面 + 冷白遮罩（248,249,251）
+     深色主题：低明度氛围色 + 墨色遮罩（16,17,20）
+     默认 55% 遮罩配合主题自适应基色保证正文可读；用户可调低遮罩或提高透明度，
+     极端组合按个人图片与偏好取舍，可用“恢复默认”回到可读性基线
+   ============================================================ */
+
+:root {
+  /* 遮罩基色：浅色主题的冷白 */
+  --bg-scrim-rgb: 248, 249, 251;
+  --bg-art-fallback: #edf0f4;
+
+  /* 说明：浅色氛围色的明度取在中浅区间（而非接近白），这样叠上 35%–85% 的冷白遮罩后
+     仍能在默认 55% 时看出各自的气质；最深处与 --text 的对比度仍 > 10:1。 */
+
+  /* 默认材质：中性雾面（default 在 App 中走真实 Acrylic，仅色块与预览使用） */
+  --bg-art-default:
+    radial-gradient(120% 110% at 14% 6%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 58%),
+    radial-gradient(110% 120% at 88% 94%, rgba(172, 186, 206, 0.62) 0%, rgba(172, 186, 206, 0) 62%),
+    linear-gradient(135deg, #eef0f3 0%, #e2e6ec 48%, #d4dbe4 100%);
+
+  /* 晨雾：冷蓝 / 淡紫 / 雾白 */
+  --bg-art-mist:
+    linear-gradient(118deg, rgba(255, 255, 255, 0) 18%, rgba(255, 255, 255, 0.42) 42%, rgba(255, 255, 255, 0) 62%),
+    radial-gradient(110% 120% at 12% 4%, rgba(188, 220, 250, 0.96) 0%, rgba(188, 220, 250, 0) 60%),
+    radial-gradient(100% 120% at 88% 16%, rgba(200, 188, 242, 0.9) 0%, rgba(200, 188, 242, 0) 62%),
+    radial-gradient(120% 120% at 52% 106%, rgba(164, 204, 236, 0.9) 0%, rgba(164, 204, 236, 0) 66%),
+    linear-gradient(140deg, #e4f0fb 0%, #dde5f7 50%, #eae5f8 100%);
+
+  /* 极光：青绿 / 蓝 / 紫，叠一条克制的斜向光带 */
+  --bg-art-aurora:
+    linear-gradient(118deg, rgba(255, 255, 255, 0) 24%, rgba(108, 226, 196, 0.4) 42%, rgba(122, 168, 240, 0.34) 56%, rgba(255, 255, 255, 0) 72%),
+    radial-gradient(100% 120% at 8% 4%, rgba(132, 226, 200, 0.96) 0%, rgba(132, 226, 200, 0) 56%),
+    radial-gradient(95% 115% at 92% 12%, rgba(146, 194, 248, 0.94) 0%, rgba(146, 194, 248, 0) 60%),
+    radial-gradient(110% 115% at 56% 108%, rgba(190, 166, 244, 0.94) 0%, rgba(190, 166, 244, 0) 64%),
+    linear-gradient(140deg, #ddf5ec 0%, #d7e9f8 50%, #e6ddf8 100%);
+
+  /* 暮色：暖橙 / 珊瑚 / 淡紫 */
+  --bg-art-dusk:
+    linear-gradient(118deg, rgba(255, 255, 255, 0) 24%, rgba(255, 232, 196, 0.45) 42%, rgba(255, 255, 255, 0) 64%),
+    radial-gradient(120% 120% at 8% 0%, rgba(255, 204, 148, 0.98) 0%, rgba(255, 204, 148, 0) 58%),
+    radial-gradient(105% 115% at 94% 16%, rgba(255, 164, 146, 0.9) 0%, rgba(255, 164, 146, 0) 60%),
+    radial-gradient(120% 120% at 52% 108%, rgba(204, 174, 238, 0.94) 0%, rgba(204, 174, 238, 0) 64%),
+    linear-gradient(140deg, #fbe9d2 0%, #f9d9d1 50%, #ead9f2 100%);
+
+  /* 湖光：青蓝 / 湖绿 / 浅金 */
+  --bg-art-lake:
+    linear-gradient(118deg, rgba(255, 255, 255, 0) 20%, rgba(255, 255, 255, 0.4) 40%, rgba(255, 255, 255, 0) 62%),
+    radial-gradient(120% 120% at 8% 6%, rgba(156, 222, 230, 0.96) 0%, rgba(156, 222, 230, 0) 58%),
+    radial-gradient(100% 120% at 92% 18%, rgba(152, 216, 184, 0.92) 0%, rgba(152, 216, 184, 0) 60%),
+    radial-gradient(110% 110% at 58% 106%, rgba(242, 220, 154, 0.92) 0%, rgba(242, 220, 154, 0) 62%),
+    linear-gradient(140deg, #d9f2f0 0%, #d3ece2 50%, #f1ecd0 100%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* 深色主题：墨色遮罩 */
+    --bg-scrim-rgb: 16, 17, 20;
+    --bg-art-fallback: #121418;
+
+    --bg-art-default:
+      radial-gradient(120% 110% at 14% 4%, rgba(74, 82, 94, 0.55) 0%, rgba(74, 82, 94, 0) 58%),
+      radial-gradient(110% 120% at 88% 94%, rgba(26, 30, 38, 0.6) 0%, rgba(26, 30, 38, 0) 62%),
+      linear-gradient(135deg, #1b1e23 0%, #15181c 50%, #101216 100%);
+
+    --bg-art-mist:
+      linear-gradient(118deg, rgba(214, 232, 255, 0) 20%, rgba(214, 232, 255, 0.08) 42%, rgba(214, 232, 255, 0) 64%),
+      radial-gradient(110% 120% at 12% 4%, rgba(92, 128, 164, 0.5) 0%, rgba(92, 128, 164, 0) 58%),
+      radial-gradient(100% 120% at 88% 14%, rgba(110, 94, 158, 0.44) 0%, rgba(110, 94, 158, 0) 62%),
+      radial-gradient(120% 120% at 54% 106%, rgba(58, 90, 126, 0.46) 0%, rgba(58, 90, 126, 0) 66%),
+      linear-gradient(140deg, #121a25 0%, #151b29 50%, #1b1826 100%);
+
+    --bg-art-aurora:
+      linear-gradient(118deg, rgba(64, 214, 186, 0) 24%, rgba(64, 214, 186, 0.16) 42%, rgba(86, 138, 232, 0.15) 56%, rgba(86, 138, 232, 0) 72%),
+      radial-gradient(100% 120% at 8% 4%, rgba(34, 154, 134, 0.58) 0%, rgba(34, 154, 134, 0) 56%),
+      radial-gradient(95% 115% at 92% 10%, rgba(40, 102, 172, 0.56) 0%, rgba(40, 102, 172, 0) 60%),
+      radial-gradient(110% 115% at 56% 108%, rgba(102, 64, 166, 0.56) 0%, rgba(102, 64, 166, 0) 64%),
+      linear-gradient(140deg, #0b1c1c 0%, #0e1a2a 50%, #181428 100%);
+
+    --bg-art-dusk:
+      linear-gradient(118deg, rgba(255, 200, 140, 0) 24%, rgba(255, 200, 140, 0.1) 42%, rgba(255, 200, 140, 0) 64%),
+      radial-gradient(120% 120% at 8% 0%, rgba(168, 94, 50, 0.56) 0%, rgba(168, 94, 50, 0) 56%),
+      radial-gradient(105% 115% at 94% 14%, rgba(152, 62, 76, 0.5) 0%, rgba(152, 62, 76, 0) 58%),
+      radial-gradient(120% 120% at 52% 108%, rgba(86, 56, 128, 0.55) 0%, rgba(86, 56, 128, 0) 64%),
+      linear-gradient(140deg, #1e1517 0%, #231820 50%, #1a1424 100%);
+
+    --bg-art-lake:
+      linear-gradient(118deg, rgba(190, 240, 244, 0) 20%, rgba(190, 240, 244, 0.08) 40%, rgba(190, 240, 244, 0) 62%),
+      radial-gradient(110% 120% at 10% 0%, rgba(30, 106, 120, 0.58) 0%, rgba(30, 106, 120, 0) 56%),
+      radial-gradient(100% 120% at 90% 16%, rgba(34, 112, 86, 0.52) 0%, rgba(34, 112, 86, 0) 60%),
+      radial-gradient(110% 110% at 60% 106%, rgba(140, 114, 54, 0.42) 0%, rgba(140, 114, 54, 0) 62%),
+      linear-gradient(140deg, #0a1b20 0%, #0e2020 50%, #181b17 100%);
+  }
+}
+
+/* ---------- 共享工具类 ---------- */
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+/* ---------- App 背景层（BackgroundBackdrop 渲染，预览同构复用） ---------- */
+
+/* 根节点建立隔离的 stacking context：z-index: -1 的背景层位于 .app 自身底色之上、
+   标题栏 / 主体 / 抽屉等内容之下。global.css 的 .app 未声明 isolation，这里补上。 */
+.app {
+  isolation: isolate;
+}
+
+.app__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  /* 透明度：1 = 完整显示 art + scrim；0 = 完全透出 App 底色（默认材质 / Acrylic） */
+  opacity: var(--bg-opacity, 1);
+  background-color: var(--bg-art-fallback);
+  background-image: var(--bg-art-default);
+  background-position: center;
+  background-size: cover;
+}
+
+.app__backdrop__art {
+  position: absolute;
+  /* 外扩 56px（> 2 × 最大模糊 24px），大模糊时四边也不会露出透明/旧底色 */
+  inset: -56px;
+  /* 三个画面调节都作用在 art 上；亮度 / 饱和度由 App 通过 inline 变量注入 */
+  filter: blur(var(--bg-blur, 0px)) brightness(var(--bg-brightness, 1))
+    saturate(var(--bg-saturation, 1));
+}
+
+.app__backdrop__scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(var(--bg-scrim-rgb), var(--bg-dim, 0.55));
+}
+
+/* 根节点背景层自带一层 1px 内描边，弥补被 backdrop 盖住的 .app inset 描边 */
+.app > .app__backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+
+/* 失焦：App 的 .app[data-active='false'] 会把根节点底色切到更实的中性面；背景层仍铺满整窗。
+   这里不再单独覆盖 filter，避免丢掉 brightness / saturation 自定义值；
+   失焦时背景经 --bg-opacity 与 App 既有 data-active 规则一并生效。 */
+
+/* ---------- 背景预设（色块 / 预览 / App 背景层共用） ---------- */
+
+.bg-art,
+.app__backdrop__art {
+  background-color: var(--bg-art-fallback);
+  background-image: var(--bg-art, var(--bg-art-default));
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+}
+
+.bg-art--default {
+  --bg-art: var(--bg-art-default);
+}
+
+.bg-art--mist {
+  --bg-art: var(--bg-art-mist);
+}
+
+.bg-art--aurora {
+  --bg-art: var(--bg-art-aurora);
+}
+
+.bg-art--dusk {
+  --bg-art: var(--bg-art-dusk);
+}
+
+.bg-art--lake {
+  --bg-art: var(--bg-art-lake);
+}
+
+/* ---------- 设置区域外壳（位于 SettingsPanel 表单最上方） ---------- */
+
+.bg-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--stroke);
+}
+
+.bg-settings__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bg-settings__heading {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bg-settings__title {
+  margin: 0;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.bg-settings__subtitle {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+.bg-settings__reset {
+  flex: 0 0 auto;
+  margin-top: -3px;
+}
+
+.bg-settings__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 200px) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bg-settings__col {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ---------- 实时预览 ---------- */
+
+.appearance-preview {
+  position: relative;
+  isolation: isolate;
+  height: 126px;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 9px;
+  /* 底色 = 默认材质近似：透明度调到 100% 时 backdrop 淡出，露出这层而不是空白 */
+  background-color: var(--bg-art-fallback);
+  background-image: var(--bg-art-default);
+  background-position: center;
+  background-size: cover;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+.appearance-preview__content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  gap: 8px;
+  padding: 7px 9px 9px;
+  color: var(--text);
+}
+
+.appearance-preview__bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.appearance-preview__mark {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.appearance-preview__brand {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.appearance-preview__status {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--text-2);
+  font-size: 9px;
+}
+
+.appearance-preview__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 2px var(--success-soft);
+}
+
+.appearance-preview__body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.appearance-preview__title {
+  margin: 0;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.appearance-preview__rows {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.appearance-preview__row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.appearance-preview__glyph {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--success);
+  background: var(--success-soft);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.appearance-preview__name {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.appearance-preview__time {
+  flex: 0 0 auto;
+  color: var(--text-2);
+  font-size: 8.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 背景选项（5 预设 + 自定义） ---------- */
+
+.bg-options {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+}
+
+.bg-option {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--text-2);
+  background: transparent;
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: center;
+  cursor: default;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.bg-option:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.bg-option:disabled {
+  opacity: 0.5;
+}
+
+/* 选中态：强调色描边 + 2px 外环 + 对勾徽标，不只靠颜色。 */
+.bg-option--selected {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+  font-weight: 600;
+}
+
+.bg-option--selected:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.bg-option:focus-visible,
+.bg-settings__reset:focus-visible,
+.bg-custom-file .btn:focus-visible,
+.bg-error__dismiss:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.bg-option__swatch {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  aspect-ratio: 16 / 10;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+  background: var(--bg-art-fallback);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transition: border-color 120ms ease;
+}
+
+.bg-option:hover:not(:disabled) .bg-option__swatch {
+  border-color: var(--stroke-strong);
+}
+
+.bg-option--selected .bg-option__swatch {
+  border-color: var(--accent);
+}
+
+.bg-option__art {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+.bg-option__img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 自定义且尚无图片：虚线占位 + 加号图标 */
+.bg-option__swatch--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-style: dashed;
+  border-color: var(--stroke-strong);
+  background: var(--bg-layer-subtle);
+  color: var(--text-2);
+}
+
+.bg-option:hover:not(:disabled) .bg-option__swatch--empty {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.bg-option__add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bg-option__check {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: var(--accent-fg);
+  background: var(--accent);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.28),
+    0 0 0 1.5px var(--focus-gap);
+}
+
+.bg-option__label {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 自定义图片操作行 ---------- */
+
+.bg-custom-file {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 24px;
+}
+
+.bg-custom-file__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.bg-custom-file__actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 1px;
+}
+
+.bg-custom-file__empty {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-3);
+  font-size: 9.5px;
+}
+
+.bg-custom-file .bg-custom-file__remove:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.bg-upload-hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+/* ---------- 画面调节滑杆（5 列紧凑网格，横跨整行） ---------- */
+
+.bg-tunings {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: start;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.bg-slider {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.bg-slider__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bg-slider__label {
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bg-slider__value {
+  color: var(--text-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bg-slider__range {
+  display: block;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.bg-slider__range:hover:not(:disabled) {
+  accent-color: var(--accent-hover);
+}
+
+.bg-slider__range:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.bg-slider__range:focus-visible {
+  outline: none;
+  border-radius: 4px;
+  box-shadow: var(--focus-ring);
+}
+
+.bg-sliders__hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-3);
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+/* ---------- 保存中 / 错误 ---------- */
+
+.bg-status,
+.bg-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.bg-status {
+  color: var(--text-2);
+  background: var(--bg-layer-subtle);
+}
+
+.bg-status__spinner {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 auto;
+  border: 1.5px solid var(--stroke-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: bg-spin 720ms linear infinite;
+}
+
+.bg-error {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.bg-error__text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.bg-error__dismiss {
+  flex: 0 0 auto;
+  color: var(--danger);
+}
+
+.bg-error .bg-error__dismiss:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+@keyframes bg-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- 响应式 ---------- */
+
+/* 约 <680px（含 640px 最小 large 窗口）：5 列滑杆收为 3 列 */
+@media (max-width: 679px) {
+  .bg-tunings {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* 窄于 560px：预览与控件堆叠；滑杆收为 2 列 */
+@media (max-width: 560px) {
+  .bg-settings__layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .appearance-preview {
+    height: 136px;
+  }
+
+  .bg-tunings {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .bg-options {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* ---------- 减少动态效果 ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-status__spinner {
+    animation: none;
+  }
+
+  .bg-option,
+  .bg-option__swatch,
+  .bg-custom-file .btn,
+  .bg-error .btn {
+    transition: none;
+  }
+}

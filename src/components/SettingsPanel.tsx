@@ -8,6 +8,7 @@
  * 4. 错误统一归一为可读文案展示，不静默吞错。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import type { BackgroundController } from '../hooks/useBackground';
 import { readableError, startScan, stopScan, updateConfig } from '../lib/api';
 import {
   draftFromConfig,
@@ -19,9 +20,11 @@ import {
   type TextField,
 } from '../lib/config';
 import type { ScanConfig } from '../lib/events';
+import { BackgroundSettings } from './BackgroundSettings';
 
 export interface SettingsPanelProps {
   config: ScanConfig;
+  background: BackgroundController;
   onClose: () => void;
   onSaved: (config: ScanConfig) => void;
   onError: (message: string) => void;
@@ -53,7 +56,13 @@ const NUMERIC_FIELDS: ReadonlyArray<NumericFieldSpec> = [
   },
 ];
 
-export function SettingsPanel({ config, onClose, onSaved, onError }: SettingsPanelProps) {
+export function SettingsPanel({
+  config,
+  background,
+  onClose,
+  onSaved,
+  onError,
+}: SettingsPanelProps) {
   const [draft, setDraft] = useState<ConfigDraft>(() => draftFromConfig(config));
   const [errors, setErrors] = useState<ConfigErrors>({});
   const [saving, setSaving] = useState(false);
@@ -181,6 +190,25 @@ export function SettingsPanel({ config, onClose, onSaved, onError }: SettingsPan
         }}
         noValidate
       >
+        <BackgroundSettings
+          settings={background.settings}
+          customImage={background.customImage}
+          busy={background.busy}
+          error={background.error}
+          onChoice={background.setChoice}
+          onBlurChange={background.setBlur}
+          onTransparencyChange={background.setTransparency}
+          onDimChange={background.setDim}
+          onBrightnessChange={background.setBrightness}
+          onSaturationChange={background.setSaturation}
+          onChooseImage={(file) => {
+            void background.applyImageFile(file);
+          }}
+          onRemoveImage={background.removeImage}
+          onReset={background.reset}
+          onClearError={background.clearError}
+        />
+
         <fieldset className="field">
           <legend className="field__legend">
             监控根目录

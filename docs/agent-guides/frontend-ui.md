@@ -25,6 +25,8 @@ src/
 │   ├── BatchCard.tsx
 │   ├── RecoveryDivider.tsx
 │   ├── OfflineBanner.tsx
+│   ├── BackgroundBackdrop.tsx # 预设 / 自定义图片背景图层（默认材质不渲染）
+│   ├── BackgroundSettings.tsx # 设置面板内的“窗口背景”区域与实时预览
 │   ├── SettingsPanel.tsx
 │   ├── ErrorBoundary.tsx
 │   └── icons.tsx
@@ -33,13 +35,17 @@ src/
 │   ├── useWindowChrome.ts
 │   ├── useWindowFocus.ts  # 窗口激活 / 失焦，驱动材质双态
 │   ├── useWindowMode.ts   # note / large：调 Rust set_window_mode，持久化模式
+│   ├── useBackground.ts   # 背景偏好 + 自定义图片的本地持久化与错误回退
 │   └── useFileSearch.ts   # 180ms 防抖 + 过期响应丢弃
 ├── lib/
 │   ├── events.ts      # ScanEvent / FileDto 类型与 listen 封装
 │   ├── reducer.ts     # 纯函数事件归约
 │   ├── api.ts         # invoke 封装、SearchHit / BrowseListing、错误归一
+│   ├── background.ts  # 背景模型、校验、localStorage / IndexedDB 存储
 │   └── format.ts      # 时间/大小/路径格式化
-└── styles/global.css
+└── styles/
+    ├── global.css     # 设计 token、布局与组件样式
+    └── background.css # 背景艺术渐变、图层、设置区与预览样式
 ```
 
 ### 1.1 视觉语言：Fluent 2 的克制 + Linear/Raycast 的密度
@@ -47,6 +53,7 @@ src/
 参考 [Fluent 2](https://fluent2.microsoft.design/)、[Windows 材质指南](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/materials) 与 [Tauri 窗口定制](https://v2.tauri.app/learn/window-customization/)：
 
 - **材质**：窗口用 Windows Acrylic（Rust 侧 `set_effects`）；外形由 DWM 负责（`DWMWCP_ROUND` + 系统阴影，不使用窗口区域），CSS 外层不画圆角。WebView 背景透明，`.app` 只叠很薄的中性层（激活态约 0.22 不透明度）；系统背板在窗口非激活时会退化成纯色，因此用 `data-active` 做**失焦双态**，失焦切到更实的中性层而不是继续叠白。不要整窗高饱和渐变，也不要用不透明底色盖住 Acrylic。
+- **自定义背景**：默认材质仍直接透出 Acrylic；选择内置氛围或自定义图片时，由 `BackgroundBackdrop` 在 `.app` 内渲染独立背景层与主题自适应遮罩。背景不能盖住内容或拦截交互，也不能把默认材质的亚克力永久铺死；详见 §1.3。
 - **排版**：`Segoe UI Variable Text` 优先；正文 12–12.5px，辅助信息 10–11px，标题 12.5–13px；数字统一 `font-variant-numeric: tabular-nums`。不靠字号层级“喊话”，靠灰度与字重分层。
 - **间距与圆角**：4px 基线；窗口 14px、卡片 9px、控件 6px、胶囊 999px。行高 31–40px，标题栏 40px，状态条 31px，底部 25px。
 - **颜色**：中性层 + 单一强调色（Light `#0078D4`，Dark `#60CDFF`）；语义色只用于类型/状态（新增绿、修改琥珀、删除红、移动蓝），不允许只靠颜色传达含义。
@@ -65,6 +72,16 @@ src/
 - **文件浏览**：`FileBrowser` 调 `browse_dir` 读取真实目录，面包屑 + 上一级 + 刷新；目录单击进入，文件双击打开。多根时点击面包屑根名循环切换根（暂用轻量切换，不额外占工具栏空间）。
 - **右键菜单**：`ContextMenu` 提供“打开 / 运行”（`open_path(action=open|run)`）、“在资源管理器中显示”（`reveal`）、“复制路径”。只在 large 模式启用；note 模式保持只读。所有路径由后端再次校验在根内，前端不拼 shell 命令。
 - **动效边界**：模式切换由 Rust 逐帧补间 200ms（不是整窗 CSS 缩放）；列表行、菜单用 120–560ms 的克制过渡；`prefers-reduced-motion` 下关闭 pulse、入场动画与尺寸补间（直接落位）。
+
+### 1.3 自定义背景
+
+- **选项**：默认材质 + 4 套内置氛围（`mist` 晨雾、`aurora` 极光、`dusk` 暮色、`lake` 湖光）+ `custom` 自定义图片。默认材质不渲染 `BackgroundBackdrop`，继续使用 Rust Acrylic；其余选项在 `.app` 内渲染 `.app__backdrop`（`z-index: -1`，`.app` 需 `isolation: isolate`），由主题自适应遮罩辅助保证文字可读，透明度 100% 时整个背景层淡出为默认材质。
+- **可调参数**：模糊 `0–24px`（默认 0）、透明度 `0–100%`（默认 0；越高越透明，100 完全透出默认材质）、遮罩 `35–85%`（默认 55）、亮度 `50–150%`（默认 100）、饱和度 `0–200%`（默认 100）。值在读写时按各自闭区间四舍五入归一化，旧记录缺少的新字段补默认值。默认材质不使用这些参数，UI 禁用全部 5 个滑杆但保留已选值。`BackgroundBackdrop` 把透明度 / 亮度 / 饱和度换算为 `--bg-opacity = (100 - transparency) / 100`、`--bg-brightness = brightness / 100`、`--bg-saturation = saturation / 100`，与 `--bg-blur` / `--bg-dim` 一起驱动共享的 `.app__backdrop*` 样式。
+- **入口与生效**：设置抽屉顶部的“窗口背景”区域，预览右侧为选项和图片操作，下方为 5 个调节滑杆；修改即时预览并自动保存，独立于监控配置表单的“保存 / 取消”。“恢复默认”重置为默认材质及全部默认参数（0 / 0 / 55 / 100 / 100），但保留已上传图片；“移除图片”才真正删除 IndexedDB 记录，当前为 `custom` 时回退默认材质，否则保留原预设。
+- **图片约束**：单张 ≤ 8 MB；仅接受 JPG / JPEG / PNG / WebP / GIF / BMP，明确拒绝 SVG 与其它类型。除 MIME / 扩展名外，读取后还校验 PNG / JPEG / GIF / WebP / BMP 文件签名，改名伪装的 SVG 或损坏字节会被拒绝；合法图片读取为 `data:` URL 后存入 IndexedDB，不经过 Rust、不上传网络。图片读取 / 写入失败、记录损坏或 `custom` 但图片缺失时显式提示并回退默认材质（设置打开时在区域顶部展示，设置关闭时在 App 顶部错误条展示），不阻塞挂件主流程。
+- **持久化**：偏好（仅 `{version, choice, blur, transparency, dim, brightness, saturation}`）写 `localStorage` 键 `shareddir.widget.background`；图片写 IndexedDB 库 `shareddir-widget-background`、store `images`、key `custom`（记录 `{dataUrl, name}`）。`localStorage` 写失败只在本次会话生效并提示；`IndexedDB` 不可用时允许浏览预设，选图时报可读错误。它不进入 `ScanConfig`，不经过 `update_config`。
+- **预览与安全**：设置面板会在区域左侧展示与真实窗口相同结构的小预览（含 5 个自定义参数与示例文字；透明到 100% 时露出默认材质近似），因为打开设置会遮住整窗；只把严格校验过的图片 `data:` URL 拼入 CSS / `src`，禁止 `dangerouslySetInnerHTML`。文件名仅作文本展示并清洗 / 限长。沿用现有 CSP（`img-src 'self' data:`、`style-src 'self' 'unsafe-inline'`），不新增 capability、`fs` / `shell` 权限、asset protocol 或远程资源。
+- **可访问性**：背景选项为带 `aria-pressed` 的按钮，选中态同时用描边与对勾表达；文件输入有可访问标签；滑杆为原生 range、键盘可调并显示当前数值；错误使用 `role="alert"`，保存中状态为 `aria-live="polite"`；`prefers-reduced-motion` 下不新增持续动画。
 
 
 ## 2. 状态模型
@@ -176,6 +193,7 @@ useEffect(() => {
 - 受控表单：根列表、全量周期、稳定性次数、批量阈值、聚合窗口等；前端校验与后端保持一致（UNC、非空、去重、不嵌套）。
 - 保存流程：`update_config` → 若 roots 改变且监控运行中，提示“需要重启监控”，执行 `stop_scan` → `start_scan(新 roots, 新 config)`。
 - 标注“需重启生效”的字段；不要假装热更新成功。
+- 表单顶部嵌入 `BackgroundSettings`：背景设置由 `useBackground` 独立管理并自动保存，不参与扫描配置的校验或“保存 / 取消”；关闭设置后新背景继续生效。
 
 ## 6. 交互与视觉
 
@@ -206,5 +224,6 @@ useEffect(() => {
 - reducer 表驱动：added/modified/removed/moved/batch/recovered/status、上限裁剪、未知事件。
 - StrictMode 双挂载测试：只 start 一次、只注册一个有效监听、卸载后不再 dispatch。
 - SettingsPanel：校验失败提示、保存调用序列、roots 变化触发重启流程。
+- 背景：`background.ts` 覆盖归一化（含透明度 / 亮度 / 饱和度与旧记录迁移）/ 损坏数据回退 / 文件类型与大小校验 / data URL / IndexedDB 语义；`useBackground` 覆盖恢复、自动保存、上传失败、移除回退与存储失败提示；`BackgroundBackdrop` 覆盖默认材质不渲染、预设变量、透明度淡出与非法 data URL 拒绝；`BackgroundSettings` 覆盖选项、文件选择、5 个滑杆、移除与错误状态。
 - TitleBar：置顶/非置顶标签切换、最小化与关闭回调、状态文案。
 - 事件契约 fixture 与 Rust 端序列化结果保持一致（可用快照测试防漂移）。

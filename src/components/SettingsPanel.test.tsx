@@ -1,6 +1,8 @@
 /** SettingsPanel 测试：前端校验、保存调用序列、roots 变化触发 stop_scan → start_scan、保存错误展示。 */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BackgroundController } from '../hooks/useBackground';
+import { DEFAULT_BACKGROUND_SETTINGS } from '../lib/background';
 import { DEFAULT_SCAN_CONFIG } from '../lib/events';
 import { SettingsPanel } from './SettingsPanel';
 
@@ -25,12 +27,40 @@ beforeEach(() => {
   mocks.startScan.mockReset().mockResolvedValue(undefined);
 });
 
-function renderPanel() {
+function makeBackground(overrides: Partial<BackgroundController> = {}): BackgroundController {
+  return {
+    settings: { ...DEFAULT_BACKGROUND_SETTINGS },
+    customImage: null,
+    busy: false,
+    error: null,
+    setChoice: vi.fn(),
+    setBlur: vi.fn(),
+    setTransparency: vi.fn(),
+    setDim: vi.fn(),
+    setBrightness: vi.fn(),
+    setSaturation: vi.fn(),
+    applyImageFile: vi.fn(async () => true),
+    removeImage: vi.fn(async () => undefined),
+    reset: vi.fn(),
+    clearError: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderPanel(background: BackgroundController = makeBackground()) {
   const onSaved = vi.fn();
   const onError = vi.fn();
   const onClose = vi.fn();
-  render(<SettingsPanel config={CONFIG} onClose={onClose} onSaved={onSaved} onError={onError} />);
-  return { onSaved, onError, onClose };
+  render(
+    <SettingsPanel
+      config={CONFIG}
+      background={background}
+      onClose={onClose}
+      onSaved={onSaved}
+      onError={onError}
+    />,
+  );
+  return { onSaved, onError, onClose, background };
 }
 
 describe('SettingsPanel', () => {
@@ -91,5 +121,19 @@ describe('SettingsPanel', () => {
     expect(await screen.findByText(/保存失败：保存失败：磁盘只读/)).toBeInTheDocument();
     expect(onError).toHaveBeenCalledWith('保存失败：磁盘只读');
     expect(mocks.stopScan).not.toHaveBeenCalled();
+  });
+
+  it('表单顶部集成窗口背景区域并透传当前选择', () => {
+    const background = makeBackground({
+      settings: { ...DEFAULT_BACKGROUND_SETTINGS, choice: 'aurora' },
+    });
+    renderPanel(background);
+
+    expect(screen.getByRole('heading', { name: '窗口背景' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '极光' })).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: '暮色' }));
+    expect(background.setChoice).toHaveBeenCalledWith('dusk');
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
   });
 });

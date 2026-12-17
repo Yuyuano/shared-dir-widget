@@ -14,6 +14,8 @@ Windows 桌面常驻挂件：监控一个或多个 UNC 共享目录，在文件�
 
 ![文件动态大窗口](docs/assets/ui-large.png)
 
+![自定义窗口背景设置](docs/assets/ui-background.png)
+
 ![文件动态便签模式](docs/assets/ui-preview.png)
 
 ## 平台与下载
@@ -27,6 +29,7 @@ Windows 桌面常驻挂件：监控一个或多个 UNC 共享目录，在文件�
 - **实时变更流**：新增 / 修改 / 删除 / 移动 / 离线恢复补报，稳定性确认后才上报，支持合批与超大拷贝聚合。
 - **双窗口模式**：大窗口是主界面（变更 / 浏览页签、搜索、最近变更摘要栏）；点击标题栏展开/收起按钮以 200ms 尺寸补间切换为只读便签小窗，冷启动直接按上次模式定尺寸。
 - **新变更入场动画**：新到的变更淡入 + 上移 6px + 语义色高亮衰减，一眼看到变化；同一批新增超过 8 条时整批不播，避免大拷贝抖动。
+- **自定义背景**：默认保留 Windows Acrylic，也可在设置里切换晨雾 / 极光 / 暮色 / 湖光四套内置氛围，或选择一张本机图片（JPG / PNG / WebP / GIF / BMP，≤ 8 MB）；支持模糊、透明度、遮罩、亮度、饱和度 5 项自定义调节，设置即时生效、自动保存，图片仅留在本机。
 - **文件检索**：大窗口按文件名 / 路径搜索内存索引（不读文件内容），`Ctrl+K` 聚焦，180ms 防抖，结果可双击打开。
 - **文件浏览与右键操作**：浏览共享根内真实目录；右键“打开 / 运行”“在资源管理器中显示”“复制路径”。所有打开操作经后端路径校验，前端不拼 shell 命令。
 - **托盘常驻**：左键显示，菜单隐藏 / 立即校验 / 退出；任务栏不出现按钮。
@@ -106,14 +109,17 @@ python tests/test_agents_docs.py -v
 | `emitWindowMs` | 500 | 事件聚合窗口 |
 | `maxEntriesPerRoot` | 500000 | 单根条目上限 |
 
+窗口背景属于前端外观偏好，不写入 `config.json`：背景选择与模糊 / 透明度 / 遮罩 / 亮度 / 饱和度保存在 `localStorage`，自定义图片保存在 IndexedDB，均只在本机；详见 [frontend-ui.md](docs/agent-guides/frontend-ui.md) §1.3。
+
 ## 产物
 
 - Windows 可执行文件：`src-tauri/target/release/shared-dir-widget.exe`
-- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.0_x64-setup.exe`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.1_x64-setup.exe`
 
 ## 使用
 
 - 拖动标题栏移动便签；图钉按钮切换置顶（默认置顶，状态会记住）。
+- 在“设置 → 窗口背景”选择内置氛围或自定义图片，并调节模糊、透明度、遮罩、亮度与饱和度；“恢复默认”回到系统材质，“移除图片”清除本机图片。
 - 点击“—”（最小化到托盘）或“×”（关闭到托盘）都只是隐藏窗口，扫描继续运行。
 - 托盘图标左键单击重新显示；右键菜单可显示、隐藏、立即校验或退出。
 - 列表行右侧的复制按钮复制完整 UNC 路径。
@@ -121,6 +127,7 @@ python tests/test_agents_docs.py -v
 ## 已知边界
 
 - 仅 Windows；本地 NTFS 与 SMB 共享均可用，SMB 通知不可用时降级为定时全量校验。
+- 自定义背景仅保存在当前 Windows 用户的应用数据中；清理 WebView 数据或重置应用配置后需要重新选择图片。
 - 大文件拷贝在稳定判定通过前不会上报；这是准确性成本。
 - 断网恢复会触发全量校验并补报，`recovered.missedCount` 为补报路径数。
 - 当前尚未在真实 SMB 与完整安装/UI 流程上完成验收，详见 [testing-and-verification.md](docs/agent-guides/testing-and-verification.md)。
