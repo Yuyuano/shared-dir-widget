@@ -55,6 +55,19 @@
 - `Online` 与 `Untrusted` 的区别只体现在诊断和校验频率，不改变对用户的“在线”语义。
 - 根进入 `Offline` 时：停止该根 watcher、清空脏目录、冻结增量处理；索引保留最后已知状态，**绝不执行删除**。
 
+## 2.1 降级为仅轮询（PollOnly）
+
+通知不可用（`ERROR_NOT_SUPPORTED`、启动失败、通道长期溢出）时：
+
+- 该根标记 `signal_mode = PollOnly`，`detail` 写明“通知不可用，仅轮询”；
+- 该标记**粘滞**：全量校验成功不会清除它，只有重建 watcher 成功才恢复 `Notify`；
+- 在线状态下每 60 s 尝试重建一次 watcher；重建成功即恢复实时并清空说明；
+- 聚合状态里它仍算 `online`，但顶层 `detail` 会写成“N 个根通知不可用，仅轮询”，
+  绝不伪装成实时。
+
+历史缺陷提醒：早期实现会在全量校验成功后无条件清掉 `untrusted` 与 `detail`，
+导致降级根被当成实时可信、UI 也不再有提示。改状态机时不要退回这种写法。
+
 ## 3. 离线状态机
 
 ### 3.1 进入离线
@@ -85,6 +98,14 @@
 
 ```
 探测成功 → 重建 watcher（先监听） → 全量校验 → 处理扫描期间脏目录
+
+探测与全量校验都在阻塞线程池里执行（`probe_root` / `builder::stream`），主循环用
+`select!` 继续响应命令，因此共享盘卡住时 `stop_scan` 依然能立刻返回——不会因为
+`engine.stop().await` 等一个超时中的 SMB 调用而卡死界面。
+
+恢复补报的事件顺序被显式固定为 `recovered` → 变更 → `status: online`：
+`build_root` 结束前调用 `force_flush_events()`（不受聚合窗口节流），否则快速扫描时
+`online` 可能先到，前端会把分组提前关闭。
         → 发 recovered + 补报变更 → Online → 重置退避
 ```
 

@@ -8,6 +8,7 @@
  * - 事件只追加展示，不反向修改后端状态。
  */
 import type { FileDto, ScanEvent, ScanState } from './events';
+import type { ChangeDto } from './api';
 
 /** 时间线硬上限：DOM 数量与内存都必须有界。 */
 export const TIMELINE_LIMIT = 500;
@@ -59,6 +60,8 @@ export interface UiState {
   unknownEventCount: number;
   /** 条目 id 生成器，保证 key 稳定且可预测。 */
   seq: number;
+  /** 是否已暂停（由后端状态同步）。 */
+  paused: boolean;
 }
 
 export const initialState: UiState = {
@@ -71,10 +74,14 @@ export const initialState: UiState = {
   error: null,
   unknownEventCount: 0,
   seq: 0,
+  paused: false,
 };
 
 export type UiAction =
   | { type: 'scan-event'; event: ScanEvent; receivedAt?: number }
+  | { type: 'restore-history'; changes: ChangeDto[] }
+  | { type: 'set-paused'; paused: boolean }
+  | { type: 'clear-timeline' }
   | { type: 'mark-read' }
   | { type: 'set-error'; message: string }
   | { type: 'clear-error' }
@@ -231,20 +238,22 @@ function reduceRemoved(
   const root = asString(event.root);
   const tag = groupTag(state, root);
   const drafts: EntryDraft[] = [];
-  for (const rawPath of event.paths) {
+  const dirFlags = Array.isArray(event.isDir) ? event.isDir : [];
+  event.paths.forEach((rawPath, index) => {
     const path = asString(rawPath);
-    if (path === '') continue;
+    if (path === '') return;
     drafts.push({
       kind: 'removed',
       root,
       path,
       name: basename(path),
-      isDir: false,
+      // 后端可能不发 isDir（旧契约）；缺失时按文件展示，避免臆造目录。
+      isDir: dirFlags[index] === true,
       size: null,
       mtime: null,
       ...tag,
     });
-  }
+  });
   if (drafts.length === 0) return state;
   const { state: next } = prependEntries(state, drafts, receivedAt);
   return { ...next, unread: next.unread + drafts.length };
@@ -319,10 +328,60 @@ function reduceScanEvent(state: UiState, event: ScanEvent, receivedAt: number): 
   }
 }
 
+/**
+ * 把持久化的历史（旧的在先）恢复进时间线。
+ *
+ * `ChangeDto` 与 `TimelineEntry` 形状不同，这里做一次显式映射；任何字段缺失都按
+ * 空值处理，绝不抛异常（历史文件可能是旧版本写的）。
+ */
+function restoreHistory(state: UiState, changes: ChangeDto[]): UiState {
+  if (changes.length === 0) return state;
+  const drafts: EntryDraft[] = [];
+  const times: number[] = [];
+  for (const change of changes) {
+    if (!isObject(change) || typeof change.path !== 'string' || change.path === '') continue;
+    const kind = change.kind;
+    if (kind !== 'added' && kind !== 'modified' && kind !== 'removed' && kind !== 'moved') continue;
+    const at = typeof change.at === 'string' ? Date.parse(change.at) : Number.NaN;
+    times.push(Number.isFinite(at) ? at : Date.now());
+    drafts.push({
+      kind,
+      root: asString(change.root),
+      path: change.path,
+      name: asString(change.name) !== '' ? asString(change.name) : basename(change.path),
+      isDir: change.isDir === true,
+      size: typeof change.size === 'number' ? change.size : null,
+      mtime: typeof change.mtime === 'string' ? change.mtime : null,
+    });
+  }
+  if (drafts.length === 0) return state;
+
+  // 旧的在前 → 依次插到头部，最终最新的在最前；receivedAt 用记录里的时间。
+  let seq = state.seq;
+  const restored: TimelineEntry[] = [];
+  for (let index = drafts.length - 1; index >= 0; index -= 1) {
+    const draft = drafts[index];
+    const receivedAt = times[index] ?? Date.now();
+    seq += 1;
+    restored.push({ ...draft, id: `${draft.kind}-${seq}`, receivedAt });
+  }
+  return {
+    ...state,
+    seq,
+    timeline: [...restored, ...state.timeline].slice(0, TIMELINE_LIMIT),
+  };
+}
+
 export function reducer(state: UiState, action: UiAction): UiState {
   switch (action.type) {
     case 'scan-event':
       return reduceScanEvent(state, action.event, action.receivedAt ?? Date.now());
+    case 'restore-history':
+      return restoreHistory(state, action.changes);
+    case 'set-paused':
+      return state.paused === action.paused ? state : { ...state, paused: action.paused };
+    case 'clear-timeline':
+      return { ...state, timeline: [], unread: 0, recovery: null, activeGroups: {} };
     case 'mark-read':
       return state.unread === 0 ? state : { ...state, unread: 0 };
     case 'set-error': {

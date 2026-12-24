@@ -13,6 +13,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ScanConfig, ScanState } from './events';
 
+/** 根的信号来源：实时通知，或通知不可用后的降级轮询。 */
+export type SignalMode = 'notify' | 'pollOnly';
+
 /** `get_status` 返回的单根状态（Rust `RootStatus`）。 */
 export interface RootStatus {
   root: string;
@@ -22,6 +25,14 @@ export interface RootStatus {
   pending: number;
   lastFullScanAt: string | null;
   nextRetrySecs: number | null;
+  /** 当前信号来源；`pollOnly` 表示只能靠定时全量校验，不承诺实时。 */
+  signalMode: SignalMode;
+  degradedCount: number;
+  skippedDeletes: number;
+  readdirFailures: number;
+  untrustedCount: number;
+  lastScanMs: number | null;
+  pendingDropped: number;
 }
 
 /** `get_status` 返回快照（Rust `ScanStatus`），`state` 为 null 时按 idle 处理。 */
@@ -31,6 +42,16 @@ export interface ScanStatus {
   totalEntries: number;
   pendingCount: number;
   detail: string | null;
+  /** 用户是否暂停了监控。 */
+  paused: boolean;
+}
+
+/** `probe_roots` 的单项结果。 */
+export interface RootProbe {
+  root: string;
+  ok: boolean;
+  isDir: boolean;
+  detail: string;
 }
 
 /** `get_recent_changes` 环形缓冲条目（Rust `ChangeDto`）。 */
@@ -184,6 +205,47 @@ export function browseDir(path: string): Promise<BrowseListing> {
   return call<BrowseListing>('browse_dir', { path });
 }
 
+/** 读取持久化的历史变更（旧的在先）；引擎未启动时也可用。 */
+export function getHistory(limit = 500): Promise<ChangeDto[]> {
+  const clamped = Math.min(500, Math.max(1, Math.trunc(limit)));
+  return call<ChangeDto[]>('get_history', { limit: clamped });
+}
+
+/** 清空磁盘上的变更历史。 */
+export function clearHistory(): Promise<void> {
+  return call<void>('clear_history');
+}
+
+/** 暂停 / 恢复监控。暂停时不做增量补扫与定时校验，索引保持不变。 */
+export function setPaused(paused: boolean): Promise<void> {
+  return call<void>('set_paused', { paused });
+}
+
+/** 预检一批根目录是否可达（在后端阻塞线程执行，不占用 UI 线程）。 */
+export function probeRoots(roots: string[]): Promise<RootProbe[]> {
+  return call<RootProbe[]>('probe_roots', { roots });
+}
+
+/** 导出当前配置为可分享的 JSON 文本。 */
+export function exportConfig(): Promise<string> {
+  return call<string>('export_config');
+}
+
+/** 导入配置文本，校验并落盘；返回新配置。 */
+export function importConfig(payload: string): Promise<ScanConfig> {
+  return call<ScanConfig>('import_config', { payload });
+}
+
+/** 读取开机自启状态。 */
+export function getAutostart(): Promise<boolean> {
+  return call<boolean>('get_autostart');
+}
+
+/** 设置开机自启。 */
+export function setAutostart(enabled: boolean): Promise<void> {
+  return call<void>('set_autostart', { enabled });
+}
+
 /** 在资源管理器中显示，或用系统关联程序打开/运行。 */
 export function openPath(path: string, action: 'open' | 'run' | 'reveal'): Promise<void> {
   return call<void>('open_path', { path, action });
@@ -200,11 +262,25 @@ export type WindowMode = 'note' | 'large';
 /**
  * 切换窗口形态。
  *
- * `animate=false` 用于启动阶段对齐持久化形态与 `prefers-reduced-motion`，
- * Rust 侧会直接 set_min_size + set_size；`animate=true` 时由 Rust 逐帧过渡。
+ * `animate=false` 用于启动阶段对齐持久化形态与 `prefers-reduced-motion`，Rust 直接落位并返回 0；
+ * `animate=true` 时 Rust 放宽 min_size 并返回过渡令牌，由前端逐帧调用 `stepWindowMode` 推进。
+ * `seamless=true` 表示当前渲染了自定义 / 预设背景：过渡期间 Rust 临时清除系统亚克力背板，
+ * 使 WebView 尚未绘制到的区域透明露出桌面，避免出现灰色空白带。
  */
-export function setWindowMode(mode: WindowMode, animate: boolean): Promise<void> {
-  return call<void>('set_window_mode', { mode, animate });
+export function setWindowMode(
+  mode: WindowMode,
+  animate: boolean,
+  seamless = false,
+): Promise<number> {
+  return call<number>('set_window_mode', { mode, animate, seamless });
+}
+
+/**
+ * 推进一帧模式过渡：`progress` 为 0–1 的线性进度，Rust 侧按 ease-out-cubic 计算尺寸与位置。
+ * 前端用 requestAnimationFrame 驱动，保证窗口尺寸跟随 WebView 绘制节奏而不是抢跑。
+ */
+export function stepWindowMode(token: number, progress: number): Promise<void> {
+  return call<void>('step_window_mode', { token, progress });
 }
 
 export const api = {
@@ -218,5 +294,14 @@ export const api = {
   searchFiles,
   browseDir,
   openPath,
+  getHistory,
+  clearHistory,
+  setPaused,
+  probeRoots,
+  exportConfig,
+  importConfig,
+  getAutostart,
+  setAutostart,
   setWindowMode,
+  stepWindowMode,
 } as const;

@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackgroundController } from '../hooks/useBackground';
+import type { NotificationController } from '../hooks/useNotifications';
 import { DEFAULT_BACKGROUND_CROP, DEFAULT_BACKGROUND_SETTINGS } from '../lib/background';
 import { DEFAULT_SCAN_CONFIG } from '../lib/events';
 import { SettingsPanel } from './SettingsPanel';
@@ -17,6 +18,13 @@ vi.mock('../lib/api', () => ({
   stopScan: mocks.stopScan,
   startScan: mocks.startScan,
   readableError: (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  // 设置面板新增区块会调用这些命令：给测试提供无副作用的默认实现。
+  clearHistory: vi.fn(async () => undefined),
+  exportConfig: vi.fn(async () => '{}'),
+  getAutostart: vi.fn(async () => false),
+  importConfig: vi.fn(async () => ({ ...DEFAULT_SCAN_CONFIG })),
+  probeRoots: vi.fn(async () => []),
+  setAutostart: vi.fn(async () => undefined),
 }));
 
 const CONFIG = { ...DEFAULT_SCAN_CONFIG, roots: ['\\\\server\\share'] };
@@ -49,6 +57,17 @@ function makeBackground(overrides: Partial<BackgroundController> = {}): Backgrou
   };
 }
 
+function makeNotifications(): NotificationController {
+  return {
+    settings: { enabled: true, changes: true, batch: true, status: true },
+    granted: true,
+    error: null,
+    setEnabled: vi.fn(),
+    setKinds: vi.fn(),
+    clearError: vi.fn(),
+  };
+}
+
 function renderPanel(background: BackgroundController = makeBackground()) {
   const onSaved = vi.fn();
   const onError = vi.fn();
@@ -57,6 +76,7 @@ function renderPanel(background: BackgroundController = makeBackground()) {
     <SettingsPanel
       config={CONFIG}
       background={background}
+      notifications={makeNotifications()}
       onClose={onClose}
       onSaved={onSaved}
       onError={onError}

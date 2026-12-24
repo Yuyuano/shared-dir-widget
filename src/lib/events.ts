@@ -26,7 +26,13 @@ export type ScanState = 'online' | 'offline' | 'indexing' | 'idle';
 export type ScanEvent =
   | { type: 'added'; root: string; files: FileDto[] }
   | { type: 'modified'; root: string; files: FileDto[] }
-  | { type: 'removed'; root: string; paths: string[] }
+  | {
+      type: 'removed';
+      root: string;
+      paths: string[];
+      /** 与 `paths` 一一对应；旧后端不发送该可选字段。 */
+      isDir?: boolean[];
+    }
   | { type: 'moved'; root: string; from: string; to: string; isDir: boolean }
   | { type: 'batch'; root: string; count: number; sample: FileDto[]; huge?: boolean }
   | { type: 'status'; state: ScanState; detail?: string }
@@ -49,6 +55,8 @@ export interface ScanConfig {
   hugeBatchThreshold: number;
   emitWindowMs: number;
   maxEntriesPerRoot: number;
+  /** 全局排除规则（glob，大小写不敏感）；命中条目既不进索引也不发事件。 */
+  excludePatterns: string[];
 }
 
 /** 与 Rust 端默认值保持一致（docs/architecture.md §7）。 */
@@ -62,6 +70,7 @@ export const DEFAULT_SCAN_CONFIG: ScanConfig = {
   hugeBatchThreshold: 200_000,
   emitWindowMs: 500,
   maxEntriesPerRoot: 500_000,
+  excludePatterns: [],
 };
 
 type JsonObject = Record<string, unknown>;
@@ -100,7 +109,9 @@ export function isScanEvent(value: unknown): value is ScanEvent {
       return (
         typeof value.root === 'string' &&
         Array.isArray(value.paths) &&
-        value.paths.every((path) => typeof path === 'string')
+        value.paths.every((path) => typeof path === 'string') &&
+        (value.isDir === undefined ||
+          (Array.isArray(value.isDir) && value.isDir.every((flag) => typeof flag === 'boolean')))
       );
     case 'moved':
       return (

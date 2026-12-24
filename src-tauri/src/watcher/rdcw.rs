@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use super::{WatcherError, WatcherMsg};
-use crate::pathutil::{child_path, normalize_root};
+use crate::pathutil::{child_path, is_safe_relative_path, normalize_root};
 
 /// Notification buffer size. 64 KB is a hard limit on SMB/UNC paths;
 /// larger buffers make `ReadDirectoryChangesW` fail with
@@ -248,6 +248,9 @@ pub fn resolve_notifications(root: &Path, buffer: &[u8]) -> Vec<ResolvedMsg> {
 /// Same as [`resolve_notifications`], but for records that were already
 /// parsed. Kept public so tests and future callers can exercise the
 /// pairing/parent-directory logic without building a byte buffer.
+///
+/// 服务端返回的名称是不可信输入：绝对路径、盘符、`.`/`..` 段一律整条丢弃并
+/// 升级为 `Untrusted`（触发全量校验），绝不让它们参与索引写入或目录枚举。
 pub fn resolve_records(root: &Path, records: &[NotifyRecord]) -> Vec<ResolvedMsg> {
     let mut messages = Vec::with_capacity(records.len() + 1);
     let mut index = 0usize;
@@ -259,6 +262,16 @@ pub fn resolve_records(root: &Path, records: &[NotifyRecord]) -> Vec<ResolvedMsg
 
         if paired_rename {
             let new_name = &records[index + 1].name;
+            if !is_safe_relative_path(&record.name) || !is_safe_relative_path(new_name) {
+                messages.push(ResolvedMsg::Untrusted {
+                    reason: format!(
+                        "notification rename escapes the watched root: {:?} -> {:?}",
+                        record.name, new_name
+                    ),
+                });
+                index += 2;
+                continue;
+            }
             messages.push(ResolvedMsg::Renamed {
                 from: child_path(root, &record.name),
                 to: child_path(root, new_name),
@@ -278,7 +291,18 @@ pub fn resolve_records(root: &Path, records: &[NotifyRecord]) -> Vec<ResolvedMsg
         }
 
         // ADDED / REMOVED / MODIFIED / orphaned OLD / orphaned NEW / unknown
-        // actions all make the parent directory worth re-reading.
+        // actions all make the parent directory worth re-reading. 空名称是唯一的
+        // 合法特例（部分服务端用它表示“整个目录有变化”），映射为根自身。
+        if !record.name.is_empty() && !is_safe_relative_path(&record.name) {
+            messages.push(ResolvedMsg::Untrusted {
+                reason: format!(
+                    "notification path escapes the watched root: {:?}",
+                    record.name
+                ),
+            });
+            index += 1;
+            continue;
+        }
         messages.push(ResolvedMsg::Dirty {
             dir: parent_dir_for(root, &record.name),
         });
@@ -345,6 +369,33 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(windows)]
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+/// 通知通道满了之后的降级信号。
+///
+/// watcher 线程从不阻塞在发送上：通道满时置位该标志并丢弃这条提示，由引擎把它
+/// 翻译成“该根通知不可信 + 强制全量校验”。这样队列有界，也不会让通知线程卡死
+/// （卡死会让 `stop()` 无法 join）。
+#[derive(Debug, Default)]
+pub struct OverflowSignal {
+    overflowed: AtomicBool,
+}
+
+impl OverflowSignal {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn trip(&self) {
+        self.overflowed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 读取并清除标志（返回“自上次检查以来是否溢出过”）。
+    pub fn take(&self) -> bool {
+        self.overflowed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 /// Cooperative stop flag shared by `WatcherHandle::stop` and the worker.
 ///
@@ -451,14 +502,15 @@ unsafe impl Send for OwnedHandle {}
 #[cfg(windows)]
 pub fn spawn(
     root: PathBuf,
-    tx: UnboundedSender<WatcherMsg>,
+    tx: Sender<WatcherMsg>,
     stop: Arc<StopToken>,
+    overflow: Arc<OverflowSignal>,
 ) -> Result<std::thread::JoinHandle<()>, WatcherError> {
     let directory = open_directory(&root)?;
     let io_event = create_event()?;
     std::thread::Builder::new()
         .name("rdcw-watcher".to_string())
-        .spawn(move || worker(root, tx, stop, directory, io_event))
+        .spawn(move || worker(root, tx, stop, overflow, directory, io_event))
         .map_err(|error| WatcherError::Message(format!("failed to spawn watcher thread: {error}")))
 }
 
@@ -499,35 +551,44 @@ fn create_event() -> Result<OwnedHandle, WatcherError> {
 #[cfg(windows)]
 fn worker(
     root: PathBuf,
-    tx: UnboundedSender<WatcherMsg>,
+    tx: Sender<WatcherMsg>,
     stop: Arc<StopToken>,
+    overflow: Arc<OverflowSignal>,
     directory: OwnedHandle,
     io_event: OwnedHandle,
 ) {
     // A panic must not take the process down: report it as `Failed` so the
     // scheduler can decide whether to rebuild the watcher.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        read_loop(&root, &tx, &stop, directory, io_event)
+        read_loop(&root, &tx, &stop, &overflow, directory, io_event)
     }));
 
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            let _ = tx.send(WatcherMsg::Failed {
-                root: root.clone(),
-                error,
-            });
+            // 终态消息（Failed / Stopped）必须尽力送达：通道满时阻塞等待而不是丢弃，
+            // 否则引擎会把“watcher 已死”误判成“仍在监听”。
+            blocking_send(
+                &tx,
+                WatcherMsg::Failed {
+                    root: root.clone(),
+                    error,
+                },
+            );
         }
         Err(panic) => {
-            let _ = tx.send(WatcherMsg::Failed {
-                root: root.clone(),
-                error: format!("watcher thread panicked: {}", panic_message(panic.as_ref())),
-            });
+            blocking_send(
+                &tx,
+                WatcherMsg::Failed {
+                    root: root.clone(),
+                    error: format!("watcher thread panicked: {}", panic_message(panic.as_ref())),
+                },
+            );
         }
     }
 
     // Always tell the engine the watcher is gone, including a user stop.
-    let _ = tx.send(WatcherMsg::Stopped { root });
+    blocking_send(&tx, WatcherMsg::Stopped { root });
 }
 
 #[cfg(windows)]
@@ -544,8 +605,11 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 #[cfg(windows)]
 fn read_loop(
     root: &Path,
-    tx: &UnboundedSender<WatcherMsg>,
+    tx: &Sender<WatcherMsg>,
     stop: &StopToken,
+    // 通道满时引擎侧会收到补发的 `Untrusted`；这里不需要额外状态，保留参数以便
+    // 未来把溢出次数统计进 watcher 侧诊断。
+    _overflow: &OverflowSignal,
     directory: OwnedHandle,
     io_event: OwnedHandle,
 ) -> Result<(), String> {
@@ -770,16 +834,58 @@ fn wait_for_stop(stop_event: HANDLE) {
 }
 
 #[cfg(windows)]
-fn send_untrusted(tx: &UnboundedSender<WatcherMsg>, root: &Path, reason: &str) -> bool {
-    tx.send(WatcherMsg::Untrusted {
-        root: root.to_path_buf(),
-        reason: reason.to_string(),
-    })
-    .is_ok()
+fn send_untrusted(tx: &Sender<WatcherMsg>, root: &Path, reason: &str) -> bool {
+    send_or_overflow(
+        tx,
+        WatcherMsg::Untrusted {
+            root: root.to_path_buf(),
+            reason: reason.to_string(),
+        },
+    )
 }
 
 #[cfg(windows)]
-fn send_resolved(tx: &UnboundedSender<WatcherMsg>, root: &Path, message: ResolvedMsg) -> bool {
+/// 从非 async 的 watcher 线程阻塞发送一条终态消息。
+///
+/// `Sender::send` 是 async 的，在普通线程里 `blocking_send` 才是正确用法；通道关闭
+/// 或接收端已丢弃时返回 false，调用方不必关心。
+fn blocking_send(tx: &Sender<WatcherMsg>, message: WatcherMsg) -> bool {
+    tx.blocking_send(message).is_ok()
+}
+
+/// 非阻塞发送：通道满时把该根标记为“需全量校验”并丢弃这条提示。
+///
+/// 通知线程绝不能阻塞在发送上：队列被塞满说明引擎正在做长任务（全量校验 / 离线
+/// 恢复），此时最省事也最正确的做法是让引擎稍后做一次全量校验。
+fn send_or_overflow(tx: &Sender<WatcherMsg>, message: WatcherMsg) -> bool {
+    match tx.try_send(message) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) => {
+            mark_overflow(tx, &dropped);
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// 通道满时补发一条 `Untrusted`（若再失败则依赖引擎侧的全量校验节奏）。
+fn mark_overflow(tx: &Sender<WatcherMsg>, dropped: &WatcherMsg) {
+    let root = match dropped {
+        WatcherMsg::Dirty { root, .. }
+        | WatcherMsg::Renamed { root, .. }
+        | WatcherMsg::Untrusted { root, .. }
+        | WatcherMsg::Failed { root, .. }
+        | WatcherMsg::Stopped { root } => root.clone(),
+    };
+    // `try_send` 仍可能失败；这没关系：引擎侧的全量校验与状态发布不依赖这条消息
+    // 一定能送达，通道恢复后脏目录会自然补齐。
+    let _ = tx.try_send(WatcherMsg::Untrusted {
+        root,
+        reason: "watcher 通知队列已满，丢弃部分提示".to_string(),
+    });
+}
+
+fn send_resolved(tx: &Sender<WatcherMsg>, root: &Path, message: ResolvedMsg) -> bool {
     let message = match message {
         ResolvedMsg::Dirty { dir } => WatcherMsg::Dirty {
             root: root.to_path_buf(),
@@ -795,7 +901,7 @@ fn send_resolved(tx: &UnboundedSender<WatcherMsg>, root: &Path, message: Resolve
             reason,
         },
     };
-    tx.send(message).is_ok()
+    send_or_overflow(tx, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1200,61 @@ mod tests {
     }
 
     #[test]
+    fn rejects_absolute_and_parent_dir_names() {
+        let root = unc_root();
+        // 绝对路径与盘符：不能 join 到根下，也不能写进索引。
+        let hostile_names = [
+            r"\\other\share\a.txt",
+            r"C:\Windows\System32\a.dll",
+            r"..\..\secret.txt",
+            r"a\..\..\b.txt",
+            "evil:stream",
+        ];
+        for hostile in hostile_names {
+            let buffer = chain(&[(FILE_ACTION_ADDED, hostile)]);
+            let messages = resolve_notifications(&root, &buffer);
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, ResolvedMsg::Untrusted { .. })),
+                "hostile name {hostile:?} must be rejected, got {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| matches!(message, ResolvedMsg::Dirty { .. })),
+                "hostile name {hostile:?} must not produce a dirty dir, got {messages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_rename_where_one_side_escapes_the_root() {
+        let root = unc_root();
+        let buffer = chain(&[
+            (FILE_ACTION_RENAMED_OLD_NAME, "ok.txt"),
+            (FILE_ACTION_RENAMED_NEW_NAME, r"..\..\evil.txt"),
+        ]);
+        let messages = resolve_notifications(&root, &buffer);
+        assert!(matches!(&messages[0], ResolvedMsg::Untrusted { .. }));
+        assert!(!messages
+            .iter()
+            .any(|message| matches!(message, ResolvedMsg::Renamed { .. })));
+    }
+
+    #[test]
+    fn accepts_normal_nested_names() {
+        let root = unc_root();
+        let buffer = chain(&[(FILE_ACTION_ADDED, r"sub\dir\file.txt")]);
+        assert_eq!(
+            resolve_notifications(&root, &buffer),
+            vec![ResolvedMsg::Dirty {
+                dir: root.join("sub").join("dir"),
+            }]
+        );
+    }
+
+    #[test]
     fn classifies_win32_error_codes() {
         assert_eq!(
             classify_win32_error(ERROR_OPERATION_ABORTED),
@@ -1133,7 +1294,7 @@ mod tests {
         let normalized =
             crate::pathutil::normalize_root(directory.path().to_string_lossy().as_ref()).unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1_024);
         let mut handle = start(directory.path(), tx).unwrap();
         assert_eq!(handle.root(), normalized.as_path());
 

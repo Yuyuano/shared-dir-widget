@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use thiserror::Error;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use rdcw::StopToken;
+
+pub use self::rdcw::OverflowSignal;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -89,11 +91,16 @@ impl Drop for WatcherHandle {
 /// watched surfaces as `Err` immediately instead of as a thread that dies
 /// right away.
 #[cfg(windows)]
-pub fn start(root: &Path, tx: UnboundedSender<WatcherMsg>) -> Result<WatcherHandle, WatcherError> {
+pub fn start(root: &Path, tx: Sender<WatcherMsg>) -> Result<WatcherHandle, WatcherError> {
     let normalized = crate::pathutil::normalize_root(root.to_string_lossy().as_ref())
         .map_err(|error| WatcherError::Message(error.to_string()))?;
     let stop = Arc::new(StopToken::new()?);
-    let join = rdcw::spawn(normalized.clone(), tx, Arc::clone(&stop))?;
+    let join = rdcw::spawn(
+        normalized.clone(),
+        tx,
+        Arc::clone(&stop),
+        OverflowSignal::new(),
+    )?;
     Ok(WatcherHandle::new(normalized, stop, join))
 }
 
@@ -101,10 +108,7 @@ pub fn start(root: &Path, tx: UnboundedSender<WatcherMsg>) -> Result<WatcherHand
 /// crate compilable so the pure parser and the rest of the engine can still be
 /// built and tested there.
 #[cfg(not(windows))]
-pub fn start(
-    _root: &Path,
-    _tx: UnboundedSender<WatcherMsg>,
-) -> Result<WatcherHandle, WatcherError> {
+pub fn start(_root: &Path, _tx: Sender<WatcherMsg>) -> Result<WatcherHandle, WatcherError> {
     Err(WatcherError::Message(
         "ReadDirectoryChangesW watcher is only available on Windows".to_string(),
     ))

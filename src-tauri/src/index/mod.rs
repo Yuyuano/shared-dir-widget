@@ -35,6 +35,9 @@ impl DirShard {
     }
 }
 
+/// 单次检索最多检查的条目数，避免宽泛查询长时间阻塞引擎线程。
+pub const MAX_SEARCH_ENTRIES: usize = 1_000_000;
+
 #[derive(Clone, Debug)]
 pub struct IndexHit {
     pub path: PathBuf,
@@ -229,6 +232,9 @@ impl IndexStore {
     /// Case-insensitive substring search over the in-memory index. Every
     /// whitespace-separated term must occur in the full path. Results are
     /// ranked by name match quality, then path length, and capped at `limit`.
+    ///
+    /// 扫描量有上界（`MAX_SEARCH_ENTRIES`）：极端大索引 + 宽泛查询（如 `.`）
+    /// 不能无限制占住引擎线程；达到上界时返回已收集的最优结果。
     pub fn search(&self, query: &str, limit: usize) -> Vec<IndexHit> {
         let terms: Vec<String> = query
             .split_whitespace()
@@ -241,6 +247,7 @@ impl IndexStore {
         }
         let joined = terms.join(" ");
         let mut hits: Vec<(u8, usize, IndexHit)> = Vec::new();
+        let mut examined = 0usize;
 
         for shard in self.dirs.iter() {
             for entry in shard.children.values() {
@@ -268,6 +275,7 @@ impl IndexStore {
                     },
                 ));
             }
+            examined += shard.children.len();
             if hits.len() > limit * 8 {
                 hits.sort_by(|a, b| {
                     a.0.cmp(&b.0)
@@ -275,6 +283,9 @@ impl IndexStore {
                         .then_with(|| a.2.path.cmp(&b.2.path))
                 });
                 hits.truncate(limit * 4);
+            }
+            if examined >= MAX_SEARCH_ENTRIES {
+                break;
             }
         }
 

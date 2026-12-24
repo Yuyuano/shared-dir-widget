@@ -5,6 +5,7 @@ Windows 桌面常驻挂件：监控一个或多个 UNC 共享目录，把新增 
 ## Overview
 
 - 技术栈：Rust（核心引擎）+ Tauri v2（桌面壳）+ React / TypeScript / Vite（前端）；目标平台仅 Windows，单机客户端，不做跨平台承诺。
+- 插件：`tauri-plugin-notification`（桌面通知）、`tauri-plugin-single-instance`（单实例）、`tauri-plugin-autostart`（开机自启）。
 - 形态：双模式无边框便签（Windows Acrylic + DWM 系统圆角）：`note` 340×430 只读提醒窗，`large` 760×560 主界面（检索、浏览、最近变更摘要）；常驻系统托盘、不占任务栏按钮；标题栏图钉切换置顶，最小化与关闭都收进托盘。
 - 仓库布局：`src-tauri/`（Rust 引擎，cargo 命令的工作目录）、`src/`（React 前端）、`docs/`（架构基准 + 8 篇指南）、`tests/`（文档校验与后续测试）。
 - 当前阶段：**MVP 核心链路已实现**：索引/并行建树、RDCW watcher、差集与稳定性、事件合批、离线恢复、Tauri 命令和 React 面板均已落地；Rust 单元测试、本地 NTFS 端到端测试与 NSIS 安装包构建已通过，release exe 可启动。真实 SMB、安装包完整安装流程与 UI 端到端验收尚未完成，不要把这些能力描述成已验收。
@@ -59,7 +60,7 @@ pnpm tauri dev --features desktop      # 同时启动 Vite 与桌面壳
 pnpm tauri build --features desktop    # 产出 NSIS 安装包
 ```
 
-> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地。已实际通过：`cargo test`（105 个单元测试 + 2 个本地端到端测试）、`cargo clippy --all-targets --features desktop -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（403 个前端用例）/ `build`、`pnpm tauri build --features desktop`（NSIS）。安装包位于 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.2_x64-setup.exe`。真实 SMB 共享、完整安装/UI 端到端验收与置顶/右键菜单实机点击仍需人工完成，不要把这些能力描述成已验收。
+> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地，并完成可靠性加固（异步 IO、流式全量校验、路径越界防护、有界队列、降级粘滞、排除规则、变更历史、暂停、诊断面板、桌面通知、单实例、开机自启、窗口位置记忆）。已实际通过：`cargo test --features desktop`（136 个库单测 + 4 个 binary 单测 + 11 个可靠性集成测试 + 2 个原有端到端测试）、`cargo clippy --all-targets --features desktop -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（422 个前端用例）/ `build`、`pnpm tauri build --features desktop`（NSIS）以及 release exe 的隐藏启动与单实例验证。安装包位于 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.3_x64-setup.exe`。真实 SMB 共享、完整安装/UI 端到端验收、托盘菜单实机点击与开机自启注册仍需人工完成，不要把这些能力描述成已验收。
 
 **不要**：编造不存在的测试命令，或把未真正执行的命令写成“已通过”。先跑，再写结论。
 
@@ -92,7 +93,7 @@ pnpm tauri build --features desktop    # 产出 NSIS 安装包
 | 变更信号源（`watcher` / RDCW） | [docs/agent-guides/watcher-rdcw.md](docs/agent-guides/watcher-rdcw.md) | 改通知解析、脏目录、溢出或句柄失效处理时 |
 | 差集补扫与稳定性（`reconcile` / `stability`） | [docs/agent-guides/reconcile-and-stability.md](docs/agent-guides/reconcile-and-stability.md) | 改差集规则、防误删、重命名、Pending 判定时 |
 | 调度、全量校验与离线恢复（`scheduler` / `offline`） | [docs/agent-guides/scheduler-and-offline.md](docs/agent-guides/scheduler-and-offline.md) | 改定时校验、退避重试、根状态机、恢复补报时 |
-| 事件节流、合批与前端契约（`emit` / events） | [docs/agent-guides/emit-and-events.md](docs/agent-guides/emit-and-events.md) | 改事件字段、合并表、batch / huge 聚合、`get_recent_changes` 时 |
+| 事件节流、合批与前端契约（`emit` / events / history） | [docs/agent-guides/emit-and-events.md](docs/agent-guides/emit-and-events.md) | 改事件字段、合并表、batch / huge 聚合、`get_recent_changes`、变更历史持久化时 |
 | Tauri 壳、命令与配置（tauri-shell） | [docs/agent-guides/tauri-shell.md](docs/agent-guides/tauri-shell.md) | 改命令契约、`AppState`、配置持久化、capability 或打包时 |
 | 前端 UI 与交互（React） | [docs/agent-guides/frontend-ui.md](docs/agent-guides/frontend-ui.md) | 改组件、reducer、事件接入、设置面板、可访问性时 |
 | 测试、故障注入与验收（testing-and-verification） | [docs/agent-guides/testing-and-verification.md](docs/agent-guides/testing-and-verification.md) | 写测试、做故障注入、跑里程碑验收或 CI 时 |

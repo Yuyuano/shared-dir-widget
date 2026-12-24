@@ -9,7 +9,20 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { BackgroundController } from '../hooks/useBackground';
-import { readableError, startScan, stopScan, updateConfig } from '../lib/api';
+import type { NotificationController } from '../hooks/useNotifications';
+import {
+  clearHistory,
+  exportConfig,
+  getAutostart,
+  importConfig,
+  probeRoots,
+  readableError,
+  setAutostart,
+  startScan,
+  stopScan,
+  updateConfig,
+  type RootProbe,
+} from '../lib/api';
 import {
   draftFromConfig,
   requiresRestart,
@@ -25,9 +38,16 @@ import { BackgroundSettings } from './BackgroundSettings';
 export interface SettingsPanelProps {
   config: ScanConfig;
   background: BackgroundController;
+  notifications: NotificationController;
   onClose: () => void;
   onSaved: (config: ScanConfig) => void;
   onError: (message: string) => void;
+  /** 清除时间线与历史后的回调（App 负责重置内存时间线）。 */
+  onClearedHistory?: () => void;
+  /** 来自右键菜单“忽略此类文件”的待追加规则。 */
+  pendingExclude?: string | null;
+  /** 规则被消费后通知 App 清空。 */
+  onConsumePendingExclude?: () => void;
 }
 
 interface NumericFieldSpec {
@@ -59,17 +79,61 @@ const NUMERIC_FIELDS: ReadonlyArray<NumericFieldSpec> = [
 export function SettingsPanel({
   config,
   background,
+  notifications,
   onClose,
   onSaved,
   onError,
+  onClearedHistory,
+  pendingExclude,
+  onConsumePendingExclude,
 }: SettingsPanelProps) {
   const [draft, setDraft] = useState<ConfigDraft>(() => draftFromConfig(config));
   const [errors, setErrors] = useState<ConfigErrors>({});
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [probes, setProbes] = useState<RootProbe[] | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [autostart, setAutostartState] = useState<boolean | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const importRef = useRef<HTMLInputElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+
+  // 右键菜单“忽略此类文件”：把规则追加进草稿，用户仍可在保存前编辑 / 删除。
+  useEffect(() => {
+    if (pendingExclude === null || pendingExclude === undefined) return;
+    setDraft((current) => {
+      const lines = current.excludePatterns
+        .split(String.fromCharCode(10))
+        .map((line) => line.trim())
+        .filter((line) => line !== '');
+      if (lines.some((line) => line.toLowerCase() === pendingExclude.toLowerCase())) {
+        return current;
+      }
+      return {
+        ...current,
+        excludePatterns: [...lines, pendingExclude].join(String.fromCharCode(10)),
+      };
+    });
+    onConsumePendingExclude?.();
+  }, [pendingExclude, onConsumePendingExclude]);
+
+  // 打开设置时读取开机自启状态（非 Tauri 预览环境会失败，静默忽略）。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const enabled = await getAutostart();
+        if (!cancelled) setAutostartState(enabled);
+      } catch {
+        if (!cancelled) setAutostartState(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -303,6 +367,201 @@ export function SettingsPanel({
             ) : null}
           </label>
         </div>
+
+        <fieldset className="field">
+          <legend className="field__legend">排除规则</legend>
+          <p className="field__hint">
+            每行一条 glob（大小写不敏感），命中的条目不进索引、不发提醒。例如
+            ~$*.docx（Office 临时文件）、*.tmp、node_modules\**。
+          </p>
+          <textarea
+            id="field-excludePatterns"
+            className="input settings__textarea"
+            rows={4}
+            spellCheck={false}
+            value={draft.excludePatterns}
+            placeholder={'~$*\n*.tmp\nnode_modules\\**'}
+            aria-invalid={errors.excludePatterns !== undefined}
+            onChange={(event) => updateText('excludePatterns', event.target.value)}
+          />
+          {errors.excludePatterns !== undefined ? (
+            <p className="field__error" role="alert">
+              {errors.excludePatterns}
+            </p>
+          ) : null}
+          <div className="settings__inline">
+            <button
+              type="button"
+              className="btn btn--tiny"
+              disabled={probing || draft.roots.every((root) => root.trim() === '')}
+              onClick={() => {
+                setProbing(true);
+                void (async () => {
+                  try {
+                    const result = await probeRoots(
+                      draft.roots.filter((root) => root.trim() !== ''),
+                    );
+                    setProbes(result);
+                  } catch (error) {
+                    onError(readableError(error));
+                  } finally {
+                    setProbing(false);
+                  }
+                })();
+              }}
+            >
+              {probing ? '检测中…' : '检测共享目录可达性'}
+            </button>
+          </div>
+          {probes !== null ? (
+            <ul className="settings__probes" aria-label="可达性检测结果">
+              {probes.map((probe) => (
+                <li key={probe.root} className={probe.ok ? 'is-ok' : 'is-bad'} title={probe.detail}>
+                  {probe.ok ? '✓' : '✕'} {probe.root} — {probe.detail}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="field">
+          <legend className="field__legend">提醒方式</legend>
+          <label className="settings__check">
+            <input
+              type="checkbox"
+              checked={notifications.settings.enabled}
+              onChange={(event) => notifications.setEnabled(event.target.checked)}
+            />
+            <span>窗口不在前台时发送桌面通知</span>
+          </label>
+          <div className="settings__checks">
+            {(
+              [
+                ['changes', '新增 / 修改'],
+                ['batch', '批量 / 大拷贝'],
+                ['status', '离线与恢复'],
+              ] as const
+            ).map(([key, label]) => (
+              <label className="settings__check" key={key}>
+                <input
+                  type="checkbox"
+                  checked={notifications.settings[key]}
+                  disabled={!notifications.settings.enabled}
+                  onChange={(event) =>
+                    notifications.setKinds({ [key]: event.target.checked } as never)
+                  }
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+          {notifications.granted === false ? (
+            <p className="field__hint">
+              系统通知权限未授予；请在 Windows 设置 → 系统 → 通知中允许本应用。
+            </p>
+          ) : null}
+          {notifications.error !== null ? (
+            <p className="field__error" role="alert">
+              {notifications.error}
+            </p>
+          ) : null}
+        </fieldset>
+
+        <fieldset className="field">
+          <legend className="field__legend">启动与数据</legend>
+          <label className="settings__check">
+            <input
+              type="checkbox"
+              checked={autostart === true}
+              disabled={autostart === null || busyAction === 'autostart'}
+              onChange={(event) => {
+                const enabled = event.target.checked;
+                setBusyAction('autostart');
+                void (async () => {
+                  try {
+                    await setAutostart(enabled);
+                    setAutostartState(enabled);
+                  } catch (error) {
+                    onError(readableError(error));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                })();
+              }}
+            />
+            <span>开机自动启动（静默驻留托盘）</span>
+          </label>
+          <div className="settings__inline">
+            <button
+              type="button"
+              className="btn btn--tiny"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const text = await exportConfig();
+                    const blob = new Blob([text], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = 'shareddir-config.json';
+                    link.click();
+                    URL.revokeObjectURL(url);
+                    setNotice('配置已导出');
+                  } catch (error) {
+                    onError(readableError(error));
+                  }
+                })();
+              }}
+            >
+              导出配置
+            </button>
+            <button type="button" className="btn btn--tiny" onClick={() => importRef.current?.click()}>
+              导入配置
+            </button>
+            <input
+              ref={importRef}
+              type="file"
+              accept="application/json,.json"
+              className="settings__file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file === undefined) return;
+                void (async () => {
+                  try {
+                    const text = await file.text();
+                    const imported = await importConfig(text);
+                    setDraft(draftFromConfig(imported));
+                    setNotice('配置已导入；若根目录变化，请保存后重启监控');
+                  } catch (error) {
+                    onError(readableError(error));
+                  }
+                })();
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn--tiny"
+              disabled={busyAction === 'history'}
+              onClick={() => {
+                setBusyAction('history');
+                void (async () => {
+                  try {
+                    await clearHistory();
+                    onClearedHistory?.();
+                    setNotice('变更历史已清除');
+                  } catch (error) {
+                    onError(readableError(error));
+                  } finally {
+                    setBusyAction(null);
+                  }
+                })();
+              }}
+            >
+              清除变更历史
+            </button>
+          </div>
+        </fieldset>
 
         {pendingRestart ? (
           <p className="feedback feedback--hint" role="status">

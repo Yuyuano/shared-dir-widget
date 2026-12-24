@@ -16,6 +16,8 @@ export interface ConfigDraft {
   maxEntriesPerRoot: string;
   /** 逗号分隔的非递减秒数序列，例如 `5,10,20,40,60`。 */
   offlineBackoff: string;
+  /** 换行或逗号分隔的 glob 排除规则（大小写不敏感）。 */
+  excludePatterns: string;
 }
 
 export type NumericField =
@@ -26,7 +28,11 @@ export type NumericField =
   | 'emitWindowMs'
   | 'maxEntriesPerRoot';
 
-export type TextField = NumericField | 'offlineBackoff';
+export type TextField = NumericField | 'offlineBackoff' | 'excludePatterns';
+
+/** 与 Rust `exclude::MAX_PATTERN_LEN` / `MAX_PATTERNS` 保持一致。 */
+export const MAX_EXCLUDE_PATTERNS = 64;
+export const MAX_EXCLUDE_PATTERN_LENGTH = 200;
 
 export type ConfigErrors = Partial<Record<keyof ConfigDraft, string>>;
 
@@ -40,6 +46,7 @@ export function draftFromConfig(config: ScanConfig): ConfigDraft {
     emitWindowMs: String(config.emitWindowMs),
     maxEntriesPerRoot: String(config.maxEntriesPerRoot),
     offlineBackoff: config.offlineBackoff.join(','),
+    excludePatterns: config.excludePatterns.join(String.fromCharCode(10)),
   };
 }
 
@@ -113,6 +120,40 @@ function parseBackoff(raw: string): { values: number[]; error: string | null } {
     if (previous !== undefined && current !== undefined && current < previous) {
       return { values: [], error: '退避间隔必须非递减（例如 5,10,20,40,60）' };
     }
+  }
+  return { values, error: null };
+}
+
+/**
+ * 解析排除规则：按换行 / 逗号拆分，去空、去重（大小写不敏感）。
+ *
+ * 只做“明显非法”的静态检查（长度、条数、未闭合的字符类）；真正的 glob 编译在
+ * Rust 侧，后端校验才是最终裁决者。
+ */
+function parseExcludePatterns(raw: string): { values: string[]; error: string | null } {
+  const parts = raw
+    .split(new RegExp('[\\n,，]+'))
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  const seen = new Set<string>();
+  const values: string[] = [];
+  for (const part of parts) {
+    if (Array.from(part).length > MAX_EXCLUDE_PATTERN_LENGTH) {
+      return {
+        values: [],
+        error: `规则过长（上限 ${MAX_EXCLUDE_PATTERN_LENGTH} 个字符）：${part.slice(0, 20)}…`,
+      };
+    }
+    if (part.includes('[') && !part.includes(']')) {
+      return { values: [], error: `字符类缺少 “]”：${part}` };
+    }
+    const key = part.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    values.push(part);
+  }
+  if (values.length > MAX_EXCLUDE_PATTERNS) {
+    return { values: [], error: `最多 ${MAX_EXCLUDE_PATTERNS} 条规则` };
   }
   return { values, error: null };
 }
@@ -207,6 +248,9 @@ export function validateDraft(draft: ConfigDraft): ValidationResult {
   const backoff = parseBackoff(draft.offlineBackoff);
   if (backoff.error !== null) errors.offlineBackoff = backoff.error;
 
+  const excludes = parseExcludePatterns(draft.excludePatterns);
+  if (excludes.error !== null) errors.excludePatterns = excludes.error;
+
   if (Object.keys(errors).length > 0) {
     return { ok: false, errors };
   }
@@ -221,6 +265,7 @@ export function validateDraft(draft: ConfigDraft): ValidationResult {
     hugeBatchThreshold: huge.value ?? DEFAULT_SCAN_CONFIG.hugeBatchThreshold,
     emitWindowMs: emitWindow.value ?? DEFAULT_SCAN_CONFIG.emitWindowMs,
     maxEntriesPerRoot: maxEntries.value ?? DEFAULT_SCAN_CONFIG.maxEntriesPerRoot,
+    excludePatterns: excludes.values,
   };
   return { ok: true, errors: {}, config };
 }

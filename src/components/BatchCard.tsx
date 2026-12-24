@@ -1,5 +1,10 @@
-/** 批量变更：紧凑汇总行，默认折叠，展开只渲染样本前 20 条。 */
-import { memo, useState } from 'react';
+/**
+ * 批量变更：紧凑汇总行，默认折叠，展开只渲染样本前 20 条。
+ *
+ * 展开时按顶层目录分组，让“1 万个文件分布在几个目录”这种信息一眼可见；
+ * 分组只基于样本（后端只发 20 条），因此明确标注为“样本分布”。
+ */
+import { memo, useMemo, useState } from 'react';
 import { formatClock, formatCount, formatSize } from '../lib/format';
 import type { BatchSummary } from '../lib/reducer';
 import { ChevronDownIcon, ChevronRightIcon, FolderIcon, FileIcon } from './icons';
@@ -15,6 +20,17 @@ export const BatchCard = memo(function BatchCard({ batch, receivedAt }: BatchCar
   const sample = batch.sample.slice(0, 20);
   const remaining = Math.max(0, batch.count - sample.length);
   const title = batch.huge ? '大规模写入' : '批量变更';
+
+  /** 样本按“所在目录”聚合，用于给出分布概览。 */
+  const groups = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const file of sample) {
+      const index = Math.max(file.path.lastIndexOf(String.fromCharCode(92)), file.path.lastIndexOf('/'));
+      const parent = index >= 0 ? file.path.slice(0, index) : file.path;
+      map.set(parent, (map.get(parent) ?? 0) + 1);
+    }
+    return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }, [sample]);
 
   return (
     <article
@@ -53,6 +69,19 @@ export const BatchCard = memo(function BatchCard({ batch, receivedAt }: BatchCar
               </li>
             ))}
           </ul>
+          {groups.length > 1 ? (
+            <div className="batch-card__groups">
+              <span className="batch-card__groups-label">样本分布</span>
+              <ul>
+                {groups.map(([parent, count]) => (
+                  <li key={parent} title={parent}>
+                    <span className="batch-card__group-count">{count}</span>
+                    <span className="batch-card__group-path">{parent}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
           {remaining > 0 ? (
             <p className="batch-card__more">还有 {formatCount(remaining)} 项未展示</p>
           ) : null}

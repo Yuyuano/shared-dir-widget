@@ -25,13 +25,19 @@ const handlers: Handler[] = [];
 
 function Harness() {
   const [state, dispatch] = useReducer(reducer, initialState);
-  const { config, listening } = useScanEvents(dispatch);
+  const { config, listening, failure, retry } = useScanEvents(dispatch);
   return (
     <div>
       <span data-testid="status">{state.status}</span>
       <span data-testid="listening">{String(listening)}</span>
       <span data-testid="roots">{config === null ? 'null' : String(config.roots.length)}</span>
       <span data-testid="error">{state.error ?? ''}</span>
+      <span data-testid="failure">{failure ?? ''}</span>
+      <span data-testid="paused">{String(state.paused)}</span>
+      <span data-testid="timeline">{String(state.timeline.length)}</span>
+      <button type="button" onClick={retry}>
+        retry
+      </button>
     </div>
   );
 }
@@ -91,9 +97,12 @@ describe('useScanEvents', () => {
     );
 
     await waitFor(() => expect(handlers).toHaveLength(2));
-    // 首轮 effect 已乐观进入 indexing；StrictMode 第二次挂载只重建监听，
-    // 不能再重复 start_scan，但状态应保留。
-    expect(screen.getByTestId('status').textContent).toBe('indexing');
+    // 首轮 effect 已忽略 duplicate start_scan；状态以 get_status 对齐后的值为准。
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'start_scan')).toHaveLength(1);
+    await waitFor(() =>
+      expect(['indexing', 'online']).toContain(screen.getByTestId('status').textContent),
+    );
+    const before = screen.getByTestId('status').textContent;
 
     const first = handlers[0];
     const last = handlers[handlers.length - 1];
@@ -108,10 +117,11 @@ describe('useScanEvents', () => {
     act(() => {
       first?.({ payload: { type: 'status', state: 'offline' } });
     });
-    expect(screen.getByTestId('status').textContent).toBe('online');
+    // 旧监听器必须失效：状态不能被它改写。
+    expect(screen.getByTestId('status').textContent).toBe(before);
   });
 
-  it('start_scan 失败时错误归一后进入 state', async () => {
+  it('start_scan 失败时错误归一后进入 state，并标记 failure', async () => {
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === 'get_config') return { ...DEFAULT_SCAN_CONFIG, roots: [ROOT] };
       if (command === 'start_scan') throw 'scan is not running';
@@ -123,6 +133,78 @@ describe('useScanEvents', () => {
     await waitFor(() =>
       expect(screen.getByTestId('error').textContent).toBe('监控未运行，请先开始监控'),
     );
+    // 失败必须可见，界面不能停在骨架屏。
+    expect(screen.getByTestId('failure').textContent).toBe('start');
+    // 乐观设置的 indexing 必须回退，否则永远显示“索引中”。
+    expect(screen.getByTestId('status').textContent).toBe('idle');
+  });
+
+  it('get_config 失败时标记 config failure，重试后能成功启动', async () => {
+    let failConfig = true;
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_config') {
+        if (failConfig) throw 'access is denied';
+        return { ...DEFAULT_SCAN_CONFIG, roots: [ROOT] };
+      }
+      return undefined;
+    });
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('failure').textContent).toBe('config'));
+
+    failConfig = false;
+    act(() => {
+      screen.getByRole('button', { name: 'retry' }).click();
+    });
+
+    await waitFor(() => expect(screen.getByTestId('failure').textContent).toBe(''));
+    await waitFor(() => expect(screen.getByTestId('roots').textContent).toBe('1'));
+    await waitFor(() =>
+      expect(mocks.invoke.mock.calls.some(([command]) => command === 'start_scan')).toBe(true),
+    );
+  });
+
+  it('启动时恢复历史时间线，并从状态同步暂停标志', async () => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_config') return { ...DEFAULT_SCAN_CONFIG, roots: [ROOT] };
+      if (command === 'get_history') {
+        return [
+          {
+            kind: 'added',
+            root: ROOT,
+            path: `${ROOT}\old.txt`,
+            name: 'old.txt',
+            isDir: false,
+            size: 1,
+            mtime: null,
+            at: '2026-01-01T09:00:00.000Z',
+          },
+        ];
+      }
+      if (command === 'get_status') {
+        return {
+          state: 'online',
+          roots: [],
+          totalEntries: 0,
+          pendingCount: 0,
+          detail: null,
+          paused: true,
+        };
+      }
+      return undefined;
+    });
+
+    const view = render(
+      <StrictMode>
+        <Harness />
+      </StrictMode>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('timeline').textContent).toBe('1'));
+    // StrictMode 二次挂载会走 get_status 分支，因此暂停标志应被同步为 true。
+    await waitFor(() => expect(screen.getByTestId('paused').textContent).toBe('true'));
+
+    view.unmount();
   });
 
   it('没有配置根目录时只监听、不调用 start_scan', async () => {

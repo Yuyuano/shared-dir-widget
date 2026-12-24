@@ -4,6 +4,8 @@ pub mod config;
 pub mod emit;
 pub mod engine;
 pub mod error;
+pub mod exclude;
+pub mod history;
 pub mod index;
 pub mod model;
 pub mod offline;

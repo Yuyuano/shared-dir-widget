@@ -16,6 +16,13 @@ import {
 import { ChangeTimeline } from './components/ChangeTimeline';
 import { BackgroundBackdrop } from './components/BackgroundBackdrop';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import {
+  EMPTY_FILTER,
+  TimelineToolbar,
+  filterTimeline,
+  type TimelineFilter,
+} from './components/TimelineToolbar';
 import { FileBrowser } from './components/FileBrowser';
 import { RecentPanel } from './components/RecentPanel';
 import { SearchBar } from './components/SearchBar';
@@ -29,11 +36,19 @@ import { useScanEvents } from './hooks/useScanEvents';
 import { useWindowChrome } from './hooks/useWindowChrome';
 import { useWindowFocus } from './hooks/useWindowFocus';
 import { useWindowMode } from './hooks/useWindowMode';
-import { openPath, readableError, rescanNow, type SearchHit } from './lib/api';
+import { useNotifications } from './hooks/useNotifications';
+import {
+  openPath,
+  readableError,
+  rescanNow,
+  setPaused as setPausedCommand,
+  type SearchHit,
+} from './lib/api';
+import { hasVisibleBackdrop } from './lib/background';
 import type { ScanConfig } from './lib/events';
 import { initialState, reducer } from './lib/reducer';
 
-type LargeTab = 'changes' | 'browse';
+type LargeTab = 'changes' | 'browse' | 'diagnostics';
 
 interface MenuTarget {
   path: string;
@@ -43,17 +58,29 @@ interface MenuTarget {
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
-  const { config, listening, setConfig } = useScanEvents(dispatch);
+  // 用 ref 桥接“事件 → 通知”，使监听回调保持稳定（不因 hook 返回值变化而重建）。
+  const notifyRef = useRef<(event: import('./lib/events').ScanEvent) => void>(() => {});
+  const { config, listening, failure, retry, setConfig } = useScanEvents(
+    dispatch,
+    (event) => notifyRef.current(event),
+  );
   const background = useBackground();
+  const seamlessResize = hasVisibleBackdrop(background.settings, background.customImage);
   const chrome = useWindowChrome();
-  const { mode, setMode, toggleMode, resizing } = useWindowMode();
+  const { mode, setMode, toggleMode, resizing } = useWindowMode({ seamless: seamlessResize });
   const active = useWindowFocus();
+  const notifications = useNotifications({ windowActive: active, paused: state.paused });
+  // 通知只依赖最新一次事件：用 ref 桥接，避免把 handleEvent 塞进监听回调造成重订阅。
+  notifyRef.current = notifications.handleEvent;
   const search = useFileSearch();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [tab, setTab] = useState<LargeTab>('changes');
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [filter, setFilter] = useState<TimelineFilter>(EMPTY_FILTER);
+  /** 右键菜单“忽略此类”暂存的规则，打开设置后由面板消费。 */
+  const [pendingExclude, setPendingExclude] = useState<string | null>(null);
   const autoOpenedSettingsRef = useRef(false);
   const roots = config?.roots ?? [];
 
@@ -103,6 +130,29 @@ export default function App() {
   const handleMarkRead = useCallback(() => {
     dispatch({ type: 'mark-read' });
   }, []);
+
+  /**
+   * “忽略此类文件”：把规则追加到配置草稿并打开设置，让用户确认后保存。
+   * 不在菜单里直接落盘——排除规则会影响索引范围，必须显式确认。
+   */
+  const handleSuggestExclude = useCallback((pattern: string) => {
+    setMode('large');
+    setSettingsOpen(true);
+    setPendingExclude(pattern);
+  }, [setMode]);
+
+  const handleTogglePause = useCallback(async () => {
+    const next = !state.paused;
+    // 乐观更新：暂停是即时反馈，失败再回滚并提示。
+    dispatch({ type: 'set-paused', paused: next });
+    dispatch({ type: 'clear-error' });
+    try {
+      await setPausedCommand(next);
+    } catch (error) {
+      dispatch({ type: 'set-paused', paused: !next });
+      dispatch({ type: 'set-error', message: readableError(error) });
+    }
+  }, [state.paused]);
 
   const handleOpenSettings = useCallback(() => {
     setMode('large');
@@ -177,6 +227,7 @@ export default function App() {
         className={`app app--${mode}${state.status === 'offline' ? ' app--offline' : ''}`}
         data-active={active ? 'true' : 'false'}
         data-resizing={resizing ? 'true' : 'false'}
+        data-seamless-resize={seamlessResize ? 'true' : 'false'}
         data-background={background.settings.choice}
       >
         <BackgroundBackdrop
@@ -209,6 +260,8 @@ export default function App() {
           canRescan={state.status !== 'idle'}
           rootCount={rootCount}
           compact={mode === 'note'}
+          paused={state.paused}
+          onTogglePause={() => void handleTogglePause()}
           onRescan={() => void handleRescan()}
           onMarkRead={handleMarkRead}
           onOpenSettings={handleOpenSettings}
@@ -259,6 +312,15 @@ export default function App() {
                   >
                     浏览
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'diagnostics'}
+                    className={`tab${tab === 'diagnostics' ? ' tab--active' : ''}`}
+                    onClick={() => handleTab('diagnostics')}
+                  >
+                    诊断
+                  </button>
                 </div>
                 <SearchBar
                   query={search.query}
@@ -271,7 +333,21 @@ export default function App() {
             ) : null}
 
             <main className={`app__main${mode === 'large' ? ' app__main--large' : ''}`}>
-              {loading ? (
+              {failure !== null ? (
+                <div className="empty" role="alert">
+                  <p className="empty__title">监控未能启动</p>
+                  <p className="empty__hint">
+                    {failure === 'listen'
+                      ? '事件监听注册失败，请重试或重启应用。'
+                      : failure === 'config'
+                        ? '读取配置失败，请检查配置目录权限。'
+                        : '启动扫描失败，请检查共享目录是否可访问。'}
+                  </p>
+                  <button type="button" className="btn btn--primary btn--sm" onClick={retry}>
+                    重试启动
+                  </button>
+                </div>
+              ) : loading ? (
                 <div className="skeleton" role="status" aria-label="正在连接监控服务">
                   <div className="skeleton__row" />
                   <div className="skeleton__row" />
@@ -288,6 +364,8 @@ export default function App() {
                     showMenu({ path: hit.path, name: hit.name, isDir: hit.isDir }, event)
                   }
                 />
+              ) : mode === 'large' && tab === 'diagnostics' ? (
+                <DiagnosticsPanel onError={handleError} />
               ) : mode === 'large' && tab === 'browse' ? (
                 <FileBrowser
                   roots={roots}
@@ -297,17 +375,27 @@ export default function App() {
                   onError={handleError}
                 />
               ) : (
-                <ChangeTimeline
-                  timeline={state.timeline}
-                  hasRoots={rootCount > 0}
-                  compact={mode === 'note'}
-                  onOpenSettings={handleOpenSettings}
-                  onContextMenu={
-                    mode === 'large'
-                      ? (target, event) => showMenu(target, event)
-                      : undefined
-                  }
-                />
+                <>
+                  {mode === 'large' ? (
+                    <TimelineToolbar
+                      entries={state.timeline}
+                      roots={roots}
+                      filter={filter}
+                      onChange={setFilter}
+                    />
+                  ) : null}
+                  <ChangeTimeline
+                    timeline={filterTimeline(state.timeline, mode === 'large' ? filter : EMPTY_FILTER)}
+                    hasRoots={rootCount > 0}
+                    compact={mode === 'note'}
+                    onOpenSettings={handleOpenSettings}
+                    onContextMenu={
+                      mode === 'large'
+                        ? (target, event) => showMenu(target, event)
+                        : undefined
+                    }
+                  />
+                </>
               )}
             </main>
           </div>
@@ -333,11 +421,13 @@ export default function App() {
             </span>
             <span className="appfooter__dot" aria-hidden="true" />
             <span className="appfooter__item">
-              {state.status === 'online'
-                ? '持续提醒中'
-                : state.status === 'idle'
-                  ? '已暂停'
-                  : '处理中'}
+              {state.paused
+                ? '提醒已暂停'
+                : state.status === 'online'
+                  ? '持续提醒中'
+                  : state.status === 'idle'
+                    ? '未在监控'
+                    : '处理中'}
             </span>
             <span className="appfooter__spacer" />
             <span className="appfooter__item appfooter__item--muted">
@@ -357,15 +447,24 @@ export default function App() {
             <SettingsPanel
               config={config}
               background={background}
+              notifications={notifications}
               onClose={handleCloseSettings}
               onSaved={handleSaved}
               onError={handleError}
+              onClearedHistory={() => dispatch({ type: 'clear-timeline' })}
+              pendingExclude={pendingExclude}
+              onConsumePendingExclude={() => setPendingExclude(null)}
             />
           </div>
         ) : null}
 
         {mode === 'large' && menu !== null ? (
-          <ContextMenu target={menu} onClose={() => setMenu(null)} onError={handleError} />
+          <ContextMenu
+            target={menu}
+            onClose={() => setMenu(null)}
+            onError={handleError}
+            onSuggestExclude={handleSuggestExclude}
+          />
         ) : null}
       </div>
     </div>

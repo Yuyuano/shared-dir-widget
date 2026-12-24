@@ -29,6 +29,12 @@ use std::path::{Path, PathBuf};
 /// `batch` 事件 `sample` 携带的最大条目数。
 pub const BATCH_SAMPLE_LIMIT: usize = 20;
 
+/// 单根单个聚合窗口内允许累积的条目上限。
+///
+/// 超过后立即把当前窗口降级为一条 `batch`（保留已累积摘要），后续条目只累加计数，
+/// 防止极端大拷贝窗口把 `BTreeMap` 撑到几十万条。
+pub const WINDOW_ENTRY_CAP: usize = 50_000;
+
 /// 连续多少次空 flush 之后视为一次突发结束。
 pub const BURST_IDLE_WINDOWS: u32 = 3;
 
@@ -90,6 +96,10 @@ struct RootBucket {
     huge_total: usize,
     /// 最近一次 huge batch 的 sample，收尾汇总复用。
     last_sample: Vec<FileDto>,
+    /// 本窗口是否已触顶并丢弃过明细；触顶后 flush 直接按 huge 收口。
+    overflowed: bool,
+    /// 本窗口因触顶而被丢弃的明细数（只计数、不再保留快照）。
+    overflow_dropped: usize,
 }
 
 impl RootBucket {
@@ -170,11 +180,22 @@ impl RootBucket {
     ///   丢弃；
     /// * 以 `key` 为目标的待发 Moved 被新快照取代（“以新路径为准”），移动被丢弃。
     fn admit_change(&mut self, key: &Path) -> bool {
+        if self.at_capacity() {
+            // 触顶：丢弃明细、只保留计数，`flush` 会按 huge batch 收口。
+            self.overflowed = true;
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            return false;
+        }
         if self.moves.keys().any(|(from, _)| from == key) {
             return false;
         }
         self.moves.retain(|(_, to), _| to != key);
         true
+    }
+
+    /// 窗口条目数是否已达上限：达到后不再累积明细，只累加计数。
+    fn at_capacity(&self) -> bool {
+        self.entries.len().saturating_add(self.moves.len()) >= WINDOW_ENTRY_CAP
     }
 
     /// 空窗口足够多之后结束当前突发。
@@ -196,7 +217,11 @@ impl RootBucket {
         let entries = std::mem::take(&mut self.entries);
         let moves = std::mem::take(&mut self.moves);
         let recovery = self.recovery.take();
-        let count = entries.len().saturating_add(moves.len());
+        let dropped = std::mem::take(&mut self.overflow_dropped);
+        let count = entries
+            .len()
+            .saturating_add(moves.len())
+            .saturating_add(dropped);
 
         if count == 0 {
             // 只有恢复标记不算“内容”：它不能延续突发，但仍必须恰好发一次。
@@ -234,9 +259,42 @@ impl RootBucket {
             });
         }
 
+        // 窗口条目数触顶：本窗口直接按 huge batch 收口，防止 `BTreeMap` 无界增长。
+        // 明细已经在 `push_*` 阶段按上限丢弃（见 `admit_change`），这里只需上报累计数。
+        if self.overflowed {
+            self.huge_active = true;
+            self.huge_total = self.burst_count;
+            self.overflowed = false;
+            let mut sample: Vec<FileDto> = Vec::new();
+            for pending in entries.values() {
+                if let Pending::Present(present) = pending {
+                    sample.push(FileDto::from_entry(&present.parent, &present.entry));
+                }
+                if sample.len() >= BATCH_SAMPLE_LIMIT {
+                    break;
+                }
+            }
+            for record in moves.values() {
+                if sample.len() >= BATCH_SAMPLE_LIMIT {
+                    break;
+                }
+                sample.push(move_dto(record));
+            }
+            sort_dtos(&mut sample);
+            self.last_sample = sample.clone();
+            out.push(ScanEvent::Batch {
+                root,
+                count: self.burst_count,
+                sample,
+                huge: Some(true),
+            });
+            return;
+        }
+
         let mut added: Vec<FileDto> = Vec::new();
         let mut modified: Vec<FileDto> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
+        let mut removed_dirs: Vec<bool> = Vec::new();
         let mut sample: Vec<FileDto> = Vec::new();
 
         for pending in entries.values() {
@@ -257,6 +315,7 @@ impl RootBucket {
                         removed_entry.is_dir,
                     );
                     removed.push(dto.path.clone());
+                    removed_dirs.push(removed_entry.is_dir);
                     sample.push(dto);
                 }
             }
@@ -319,6 +378,7 @@ impl RootBucket {
             out.push(ScanEvent::Removed {
                 root: root.clone(),
                 paths: removed,
+                is_dir: Some(removed_dirs),
             });
         }
         moved_events.sort_unstable();
@@ -374,6 +434,14 @@ impl EventBatcher {
             config: config.clone(),
             roots: BTreeMap::new(),
         }
+    }
+
+    /// 热更新阈值：保留各桶已累积的待发内容，只替换配置快照。
+    ///
+    /// 用 `EventBatcher::new` 重建会丢掉当前窗口里尚未 flush 的变更与恢复标记，
+    /// 因此在运行中更新配置必须走这个方法。
+    pub fn set_config(&mut self, config: &ScanConfig) {
+        self.config = config.clone();
     }
 
     /// 记录一条针对 `root` 的已确认变更。`parent` 是受影响条目所在的目录

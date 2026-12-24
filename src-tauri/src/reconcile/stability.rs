@@ -10,9 +10,8 @@
 
 use crate::model::{FileEntry, Fingerprint};
 use crate::pathutil::{fold_path, strip_prefix_ci};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 /// 路径进入 Pending 的原因：尚未宣告的新增，或已宣告存在文件的修改仍在变化。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +45,7 @@ struct PendingItem {
     entry: FileEntry,
     fingerprint: Fingerprint,
     stable_count: u32,
-    first_seen: Instant,
-    /// 插入序号，用于在 `Instant` 相同时给出确定的淘汰顺序。
+    /// 插入序号，淘汰顺序的唯一依据（单调递增，没有并列）。
     seq: u64,
 }
 
@@ -55,11 +53,23 @@ struct PendingItem {
 ///
 /// map 的 key 用 [`fold_path`] 折叠，因此路径查找是大小写不敏感的（Windows 语义），
 /// 而展示路径保留原始大小写。
+///
+/// 淘汰顺序由插入序号维护的 `order` 双端队列决定：每个 key 在队列里至多出现一次，
+/// 队列头永远是最旧的有效条目。因此插满是 O(1) 摊还，不会出现“每插入一条就全表
+/// 扫描找最旧项”的 O(N²) 退化。
 pub struct PendingQueue {
     checks: u32,
     max_entries: usize,
     internal: HashMap<PathBuf, PendingItem>,
+    /// 按插入序号排序的 `Added` / 非 `Added` 两条淘汰顺序。
+    ///
+    /// 用 `BTreeSet<(seq, key)>` 而不是每次线性扫描：淘汰最旧条目是 O(log n)，
+    /// 且“优先淘汰最旧的 Added”可以用两条独立有序集合直接表达。
+    added_order: BTreeSet<(u64, PathBuf)>,
+    other_order: BTreeSet<(u64, PathBuf)>,
     seq: u64,
+    /// 因容量上限被淘汰、从未对外宣告过的路径数（诊断用）。
+    dropped: u64,
 }
 
 impl PendingQueue {
@@ -70,13 +80,26 @@ impl PendingQueue {
             checks: checks.max(1),
             max_entries,
             internal: HashMap::new(),
+            added_order: BTreeSet::new(),
+            other_order: BTreeSet::new(),
             seq: 0,
+            dropped: 0,
         }
     }
 
-    /// 正在等待确认的条目数。
+    /// 正在等待确认的条目数。O(1)。
     pub fn len(&self) -> usize {
         self.internal.len()
+    }
+
+    /// 因容量上限被淘汰、从未宣告的路径累计数。
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// 调整确认所需轮数（配置热更新用）；已有条目的计数保持不变。
+    pub fn set_checks(&mut self, checks: u32) {
+        self.checks = checks.max(1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -123,6 +146,13 @@ impl PendingQueue {
         }
 
         self.seq += 1;
+        let seq = self.seq;
+        let order = if kind == PendingKind::Added {
+            &mut self.added_order
+        } else {
+            &mut self.other_order
+        };
+        order.insert((seq, key.clone()));
         self.internal.insert(
             key,
             PendingItem {
@@ -131,15 +161,27 @@ impl PendingQueue {
                 entry,
                 fingerprint,
                 stable_count: 0,
-                first_seen: Instant::now(),
-                seq: self.seq,
+                seq,
             },
         );
     }
 
     /// 从队列移除一个路径（例如已在别处确认，或所在目录被删除）。
     pub fn remove(&mut self, path: &Path) {
-        self.internal.remove(&fold_path(path));
+        let key = fold_path(path);
+        if let Some(item) = self.internal.remove(&key) {
+            self.unindex(&key, item.kind, item.seq);
+        }
+    }
+
+    /// 从淘汰索引里移除一条记录。
+    fn unindex(&mut self, key: &Path, kind: PendingKind, seq: u64) {
+        let order = if kind == PendingKind::Added {
+            &mut self.added_order
+        } else {
+            &mut self.other_order
+        };
+        order.remove(&(seq, key.to_path_buf()));
     }
 
     /// 目录重命名后改写所有 Pending 路径的前缀。
@@ -168,17 +210,29 @@ impl PendingQueue {
             }
             if self.internal.contains_key(&new_key) {
                 // 目标路径已经在跟踪中：保留这条有效记录，丢弃旧前缀下的过期记录。
-                self.internal.remove(&old_key);
+                if let Some(item) = self.internal.remove(&old_key) {
+                    self.unindex(&old_key, item.kind, item.seq);
+                }
                 continue;
             }
             if let Some(mut item) = self.internal.remove(&old_key) {
+                self.unindex(&old_key, item.kind, item.seq);
                 item.display = new_display;
+                let order = if item.kind == PendingKind::Added {
+                    &mut self.added_order
+                } else {
+                    &mut self.other_order
+                };
+                order.insert((item.seq, new_key.clone()));
                 self.internal.insert(new_key, item);
             }
         }
     }
 
     /// 当前 Pending 的展示路径，按折叠路径排序，便于诊断与测试稳定比较。
+    ///
+    /// 该函数会克隆并排序全部路径，**不要**在周期性状态发布的热路径上调用；
+    /// 只需要计数时用 [`PendingQueue::len`]。
     pub fn paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
             .internal
@@ -201,7 +255,10 @@ impl PendingQueue {
 
         match current {
             None => {
-                let item = self.internal.remove(&key).expect("上一步已确认存在");
+                let Some(item) = self.internal.remove(&key) else {
+                    return PendingOutcome::None;
+                };
+                self.unindex(&key, item.kind, item.seq);
                 PendingOutcome::Vanished {
                     path: item.display,
                     kind: item.kind,
@@ -210,7 +267,9 @@ impl PendingQueue {
             Some(entry) => {
                 let fingerprint = entry.fingerprint();
                 let confirmed = {
-                    let item = self.internal.get_mut(&key).expect("上一步已确认存在");
+                    let Some(item) = self.internal.get_mut(&key) else {
+                        return PendingOutcome::None;
+                    };
                     item.entry = entry;
                     if item.fingerprint != fingerprint {
                         item.fingerprint = fingerprint;
@@ -223,7 +282,10 @@ impl PendingQueue {
                 };
 
                 if confirmed {
-                    let item = self.internal.remove(&key).expect("上一步已确认存在");
+                    let Some(item) = self.internal.remove(&key) else {
+                        return PendingOutcome::None;
+                    };
+                    self.unindex(&key, item.kind, item.seq);
                     PendingOutcome::Confirmed {
                         path: item.display,
                         kind: item.kind,
@@ -239,24 +301,30 @@ impl PendingQueue {
     /// 清空所有 Pending 条目，不产生任何事件。
     pub fn clear(&mut self) {
         self.internal.clear();
+        self.added_order.clear();
+        self.other_order.clear();
     }
 
-    /// 淘汰一条条目：优先最旧的 `Added`，否则最旧条目。
+    /// 淘汰一条条目：优先最旧的 `Added`，否则最旧条目。O(log n)。
     fn evict_oldest(&mut self) {
-        let oldest_added = self
-            .internal
-            .iter()
-            .filter(|(_, item)| item.kind == PendingKind::Added)
-            .min_by_key(|(_, item)| (item.first_seen, item.seq))
-            .map(|(key, _)| key.clone());
-        let victim = oldest_added.or_else(|| {
-            self.internal
-                .iter()
-                .min_by_key(|(_, item)| (item.first_seen, item.seq))
-                .map(|(key, _)| key.clone())
-        });
-        if let Some(key) = victim {
-            self.internal.remove(&key);
+        let victim = self
+            .added_order
+            .first()
+            .map(|(seq, key)| (*seq, key.clone()))
+            .or_else(|| {
+                self.other_order
+                    .first()
+                    .map(|(seq, key)| (*seq, key.clone()))
+            });
+        let Some((seq, key)) = victim else {
+            return;
+        };
+        let _ = seq;
+        if let Some(item) = self.internal.remove(&key) {
+            self.unindex(&key, item.kind, item.seq);
+            // 淘汰即“从未宣告过的路径”永久丢失：`Added` 再也不会补报，`Modified`
+            // 的变更也不会再上报。计数进诊断，便于发现容量不足。
+            self.dropped += 1;
         }
     }
 }
@@ -664,5 +732,202 @@ mod tests {
             queue.resolve(Path::new("C:\\root\\a.txt"), Some(file("a.txt", 1, 1))),
             PendingOutcome::Confirmed { .. }
         ));
+    }
+
+    #[test]
+    fn set_checks_updates_future_confirmations() {
+        let mut queue = PendingQueue::new(1, 10);
+        queue.set_checks(3);
+        assert_eq!(queue.checks(), 3);
+        let target = path("C:\\root\\a.txt");
+        queue.track(target.clone(), PendingKind::Added, file("a.txt", 1, 1));
+        assert!(matches!(
+            queue.resolve(&target, Some(file("a.txt", 1, 1))),
+            PendingOutcome::None
+        ));
+        assert!(matches!(
+            queue.resolve(&target, Some(file("a.txt", 1, 1))),
+            PendingOutcome::None
+        ));
+        assert!(matches!(
+            queue.resolve(&target, Some(file("a.txt", 1, 1))),
+            PendingOutcome::Confirmed { .. }
+        ));
+    }
+
+    #[test]
+    fn eviction_prefers_oldest_added_and_counts_drops() {
+        let mut queue = PendingQueue::new(1, 2);
+        queue.track(
+            path("C:\\root\\1.txt"),
+            PendingKind::Added,
+            file("1.txt", 1, 1),
+        );
+        queue.track(
+            path("C:\\root\\2.txt"),
+            PendingKind::Modified,
+            file("2.txt", 1, 1),
+        );
+        queue.track(
+            path("C:\\root\\3.txt"),
+            PendingKind::Added,
+            file("3.txt", 1, 1),
+        );
+        // 最旧的 Added（1.txt）先被淘汰，Modified 保留。
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\2.txt", "C:\\root\\3.txt"]
+        );
+        assert_eq!(queue.dropped(), 1);
+    }
+
+    #[test]
+    fn eviction_falls_back_to_oldest_other_when_no_added_remains() {
+        let mut queue = PendingQueue::new(1, 2);
+        for name in ["1.txt", "2.txt"] {
+            queue.track(
+                path(&format!("C:\\root\\{name}")),
+                PendingKind::Modified,
+                file(name, 1, 1),
+            );
+        }
+        queue.track(
+            path("C:\\root\\3.txt"),
+            PendingKind::Modified,
+            file("3.txt", 1, 1),
+        );
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\2.txt", "C:\\root\\3.txt"]
+        );
+        assert_eq!(queue.dropped(), 1);
+    }
+
+    #[test]
+    fn eviction_index_stays_consistent_after_remove_and_confirm() {
+        let mut queue = PendingQueue::new(1, 3);
+        queue.track(
+            path("C:\\root\\a.txt"),
+            PendingKind::Added,
+            file("a.txt", 1, 1),
+        );
+        queue.track(
+            path("C:\\root\\b.txt"),
+            PendingKind::Added,
+            file("b.txt", 1, 1),
+        );
+        queue.track(
+            path("C:\\root\\c.txt"),
+            PendingKind::Added,
+            file("c.txt", 1, 1),
+        );
+
+        // 移除中间一条后索引仍一致：再插入一条不会把已移除的 b 当成淘汰对象。
+        queue.remove(Path::new("C:\\root\\b.txt"));
+        queue.track(
+            path("C:\\root\\d.txt"),
+            PendingKind::Added,
+            file("d.txt", 1, 1),
+        );
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\a.txt", "C:\\root\\c.txt", "C:\\root\\d.txt"]
+        );
+        assert_eq!(queue.dropped(), 0, "容量未满时不应淘汰");
+
+        // 再插入一条触发淘汰：最旧的 Added 是 a.txt。
+        queue.track(
+            path("C:\\root\\e.txt"),
+            PendingKind::Added,
+            file("e.txt", 1, 1),
+        );
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\c.txt", "C:\\root\\d.txt", "C:\\root\\e.txt"]
+        );
+        assert_eq!(queue.dropped(), 1);
+
+        // 确认一条后，下次淘汰继续按插入顺序推进，不重复淘汰。
+        assert!(matches!(
+            queue.resolve(Path::new("C:\\root\\c.txt"), Some(file("c.txt", 1, 1))),
+            PendingOutcome::Confirmed { .. }
+        ));
+        queue.track(
+            path("C:\\root\\f.txt"),
+            PendingKind::Added,
+            file("f.txt", 1, 1),
+        );
+        // 确认 c 后容量回到 2，插入 f 尚未满员，不会触发新的淘汰。
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\d.txt", "C:\\root\\e.txt", "C:\\root\\f.txt"]
+        );
+        assert_eq!(queue.dropped(), 1);
+    }
+
+    #[test]
+    fn rename_prefix_keeps_eviction_index_in_sync() {
+        let mut queue = PendingQueue::new(1, 2);
+        queue.track(
+            path("C:\\root\\old\\a.txt"),
+            PendingKind::Added,
+            file("a.txt", 1, 1),
+        );
+        queue.rename_prefix(Path::new("C:\\root\\old"), Path::new("C:\\root\\new"));
+        queue.track(
+            path("C:\\root\\new\\b.txt"),
+            PendingKind::Added,
+            file("b.txt", 1, 1),
+        );
+        // 容量 2、当前 1 条：插入 b 后正好 2 条，不触发淘汰，改名后的 a 仍在。
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\new\\a.txt", "C:\\root\\new\\b.txt"]
+        );
+        assert_eq!(queue.dropped(), 0);
+        // 再插一条触发淘汰：淘汰索引里记录的必须是改名后的新 key，而不是旧 key。
+        queue.track(
+            path("C:\\root\\new\\c.txt"),
+            PendingKind::Added,
+            file("c.txt", 1, 1),
+        );
+        assert_eq!(
+            display(&queue.paths()),
+            vec!["C:\\root\\new\\b.txt", "C:\\root\\new\\c.txt"]
+        );
+        assert_eq!(queue.dropped(), 1);
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        // clear 之后淘汰索引也清空，不会出现幽灵条目。
+        queue.track(
+            path("C:\\root\\z.txt"),
+            PendingKind::Added,
+            file("z.txt", 1, 1),
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn mass_insert_after_capacity_is_cheap_and_bounded() {
+        // 容量 1_000，插入 50_000 条：如果淘汰仍是 O(n) 全表扫描，这里会明显变慢。
+        let mut queue = PendingQueue::new(1, 1_000);
+        let started = std::time::Instant::now();
+        for index in 0..50_000 {
+            let name = format!("{index}.txt");
+            queue.track(
+                path(&format!("C:\\root\\{name}")),
+                PendingKind::Added,
+                file(&name, 1, 1),
+            );
+        }
+        assert_eq!(queue.len(), 1_000, "队列必须严格有界");
+        assert_eq!(queue.dropped(), 49_000);
+        // 现代机器上 O(n log n) 全量插入应远小于 5 s；这里给出宽松上限用于捕捉退化。
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "mass insert took {:?}",
+            started.elapsed()
+        );
     }
 }

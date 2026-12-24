@@ -111,6 +111,14 @@ status { state: 'online' }
 - 前端收到 `recovered` 后开启归组，直到同根的下一个 `status`（通常是 `online`）关闭；`missedCount = 0` 也要发送，用于收尾。
 - `recovered` 必须先于该批补报；实现上恢复标记与 `ChangeSet` 同序进入 emitter，flush 时先发标记再发变更。
 
+## 6.1 通道满与暂停
+
+- `status` 事件只有聚合状态 + 一句话 detail；**每根诊断**走 `get_status`，
+  避免把高频诊断塞进事件流。
+- `removed` 事件额外携带可选 `isDir: boolean[]`（与 `paths` 一一对应），前端据此
+  区分目录删除；旧前端忽略该字段即可，属于纯加法。
+- 暂停时引擎不产出新事件；`lock` 前后都不做 flush 之外的副作用。
+
 ## 7. 最近变更环形缓冲
 
 - 容量上限 1 000 条（可配），按路径存最近确认的 `ChangeDto`：`{ kind, root, path, name, isDir, size, mtime, at }`。
@@ -132,6 +140,19 @@ await invoke('start_scan', { roots, config });
 - 时间线设硬上限（如 500 条）并使用虚拟滚动；批量卡片默认折叠，展示 `count` 与 `sample`，提供“还有 N 项”提示。
 - `recovered` 插入分隔线并归组；离线状态在顶部状态条常驻，不要只靠 toast。
 - 所有事件只追加展示，不反向修改后端状态；设置变更通过命令完成。
+
+## 8.1 变更历史（history）
+
+已确认变更除了进内存环形缓冲（1 000 条），还会追加写入
+`app_config_dir()/changes.jsonl`：
+
+- 每行一个 `ChangeDto` JSON，追加写，不做 fsync（崩溃最多丢最后几条）；
+- 超过 5 000 行时重写为最近一半，保证文件有界；
+- 读取时跳过损坏行与超长行（单行上限 64 KB），最多恢复 500 条；
+- 写入失败不阻塞事件流，错误记录在引擎内部供诊断；
+- `clear_history` 清空文件；前端“清除变更历史”会同时清空内存时间线。
+
+历史恢复只影响时间线展示，不参与索引与变更判定——它不是一个“事件补课”机制。
 
 ## 9. 实现建议
 

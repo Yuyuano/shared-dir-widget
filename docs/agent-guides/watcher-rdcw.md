@@ -59,6 +59,18 @@ struct NotifyRecord {
 5. 父目录计算：去掉路径最后一段；根目录下的条目父目录即根，注意不要产生空路径。
 6. 所有路径拼接后交给 `PathNormalizer` 统一规范化，禁止 watcher 自己拼 UNC 字符串。
 
+## 4.1 名称校验（不可信输入）
+
+`FILE_NOTIFY_INFORMATION` 的文件名来自服务端，必须当作不可信输入处理：
+
+- 绝对路径（`\` 开头、`\\server\...`）、盘符（`C:`）、可变数据流（含 `:`）；
+- `.` / `..` 段、空段；
+- 任一条命中即**整条丢弃**并升级为 `Untrusted`，触发全量校验。
+
+否则 `Path::join` 遇到绝对路径会替换整个根，`..` 也能让脏目录跑到根外，
+进而让 `read_dir` 与索引写入发生在已配置范围之外。引擎侧还有第二道防线：
+`push_dirty` / `process_dirty_dir` / `process_rename` 入口都做 `is_within` 校验。
+
 ## 5. 消息与背压
 
 ```rust
@@ -85,8 +97,16 @@ pub enum WatcherMsg {
 | `ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` | 该共享不支持通知 | 本会话标记不可信，仅靠定时全量校验，UI 显示“通知不可用，仅轮询” |
 | `ERROR_INVALID_HANDLE` / `ERROR_ACCESS_DENIED` / `ERROR_BAD_NETPATH` / `ERROR_NETNAME_DELETED` | 句柄失效或共享掉线 | 关闭句柄，上报 `Failed`，交由离线状态机退避重建 |
 | 连续多次溢出 | 通知通道不可靠 | 合并为一次根级全量校验，不重复排队；诊断页计数 |
+| 引擎消息通道已满 | 引擎正在长任务（全量 / 恢复） | watcher **不阻塞**：丢弃该提示并补发一条 `Untrusted`，由引擎做全量兜底 |
 
 **溢出不需要重建句柄**，除非同时出现句柄错误；重建只发生在句柄失效、配置变更或恢复在线时。重建前必须先停掉旧线程并 join，避免两个 watcher 同时上报。
+
+通道背压：`WatcherMsg` 通道是有界的。普通提示用 `try_send`，满时丢提示 + 补发
+`Untrusted`；**终态消息**（`Failed` / `Stopped`）用 `blocking_send`——它们必须送达，
+否则引擎会把“watcher 已死”误判为“仍在监听”。
+
+注意 `Sender::send` 是 async 的，在普通线程里直接 `let _ = tx.send(...)` 会静默丢弃；
+这是本模块曾经出现过的真实缺陷，改动发送路径时务必用 `try_send` 或 `blocking_send`。
 
 ## 7. 停止与重建
 

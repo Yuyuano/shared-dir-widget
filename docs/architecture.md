@@ -73,6 +73,8 @@
 | `reconcile` | 差集补扫、防误删、重命名、稳定性判定 | [reconcile-and-stability](agent-guides/reconcile-and-stability.md) |
 | `scheduler` / `offline` | 5 分钟全量校验、退避重试、恢复补报 | [scheduler-and-offline](agent-guides/scheduler-and-offline.md) |
 | `emit` | 节流、合批、超大拷贝聚合、事件契约 | [emit-and-events](agent-guides/emit-and-events.md) |
+| `exclude` | 全局 glob 排除规则：编译、匹配、上限与错误 | [reconcile-and-stability](agent-guides/reconcile-and-stability.md) |
+| `history` | 变更历史 JSONL 追加、滚动压缩、启动恢复 | [emit-and-events](agent-guides/emit-and-events.md) |
 | Tauri 壳 | 命令、状态注入、配置持久化、权限与打包 | [tauri-shell](agent-guides/tauri-shell.md) |
 | 前端 | 状态条、时间线、批量卡片、设置面板 | [frontend-ui](agent-guides/frontend-ui.md) |
 | 测试 | 单测、故障注入、SMB 手工验收 | [testing-and-verification](agent-guides/testing-and-verification.md) |
@@ -129,8 +131,21 @@ pub struct ChangeSet {
 #[tauri::command] async fn search_files(query: String, limit: usize) -> Result<Vec<SearchHitDto>, String>;
 #[tauri::command] async fn browse_dir(path: String) -> Result<BrowseListing, String>;
 #[tauri::command] fn open_path(path: String, action: String) -> Result<(), String>;
-#[tauri::command] fn set_window_mode(mode: String, animate: bool); // note / large，Rust 负责尺寸动画与持久化
+#[tauri::command] fn set_window_mode(mode: String, animate: bool, seamless: bool) -> u64; // note / large，返回过渡令牌（0=直接落位）
+#[tauri::command] fn step_window_mode(token: u64, progress: f64); // 前端 rAF 推进一帧尺寸/位置过渡
+#[tauri::command] fn set_paused(paused: bool) -> Result<(), String>; // 暂停 / 恢复增量补扫与定时校验
+#[tauri::command] fn get_history(limit: usize) -> Result<Vec<ChangeDto>, String>; // 读取持久化历史
+#[tauri::command] fn clear_history() -> Result<(), String>; // 清空历史文件
+#[tauri::command] async fn probe_roots(roots: Vec<String>) -> Vec<RootProbe>; // 可达性预检
+#[tauri::command] fn export_config() -> Result<String, String>; // 导出配置包
+#[tauri::command] fn import_config(payload: String) -> Result<ScanConfig, String>; // 导入配置包
+#[tauri::command] fn get_autostart() -> Result<bool, String>; // 开机自启状态
+#[tauri::command] fn set_autostart(enabled: bool) -> Result<(), String>; // 开机自启开关
 ```
+
+> `open_path` 与 `browse_dir` 都是 `async` 命令：路径校验（含 `canonicalize`）与真正的
+> IO 在同一个阻塞任务里完成，调用 `open` 前会再解析一次真实路径，缩小 TOCTOU 窗口。
+> 同步命令一律不得访问共享目录，否则会阻塞 UI 线程。
 
 事件（Rust → 前端，统一事件名 `scan://event`）：
 
@@ -138,7 +153,7 @@ pub struct ChangeSet {
 type ScanEvent =
   | { type: 'added';    root: string; files: FileDto[] }
   | { type: 'modified'; root: string; files: FileDto[] }
-  | { type: 'removed';  root: string; paths: string[] }
+  | { type: 'removed';  root: string; paths: string[]; isDir?: boolean[] }
   | { type: 'moved';    root: string; from: string; to: string; isDir: boolean }
   | { type: 'batch';    root: string; count: number; sample: FileDto[] }
   | { type: 'status';   state: 'online' | 'offline' | 'indexing' | 'idle'; detail?: string }
@@ -147,12 +162,18 @@ type ScanEvent =
 
 契约规则：事件名与字段只做加法变更；新增字段必须可选；破坏性变更需同步修改本文与前端类型并升级契约版本。事件顺序只在同一聚合窗口内保证，前端不得依赖跨窗口严格顺序。
 
+`status` 事件只承载聚合状态与一句话 detail；**每根诊断**（信号模式、跳过删除次数、
+读取失败次数、通知异常次数、最近扫描耗时、下次重试）通过 `get_status` 的
+`RootStatus` 返回，前端在诊断面板里按需轮询，避免把高频诊断塞进事件流。
+
+`removed` 事件的 `isDir` 与 `paths` 一一对应；缺失时前端按“文件”展示，不得臆造目录。
+
 ### 6.1 窗口、托盘与置顶
 
 - 形态是**双模式便签**：
   - `note`：340×430，只读，只展示状态条与变更流；不承载设置、搜索与右键操作。
   - `large`：760×560，主界面；“变更 / 浏览”双页签 + 检索框，右侧“最近变更 / 共享目录”摘要栏，设置也在这一模式。
-  - 模式由标题栏按钮切换：前端调 `set_window_mode(mode, animate)`，Rust 先放宽 `min_size`，再以 200ms ease-out-cubic 逐帧改尺寸，落位后收紧到目标模式的 `min_size`，并把窗口夹回当前显示器工作区。模式同时写入 `app_config_dir()/window-mode.json` 与 `localStorage`；冷启动时 Rust 先按 `window-mode.json` 定尺寸、装好材质再 `show()`，避免先亮大窗再缩成便签的闪跳。
+  - 模式由标题栏按钮切换：前端先让新形态完成首帧绘制（double rAF），再调 `set_window_mode(mode, animate, seamless)` 拿过渡令牌；Rust 先放宽 `min_size` 并计算夹回工作区后的目标位置，前端再以 requestAnimationFrame 逐帧调 `step_window_mode(token, progress)` 推进 200ms ease-out-cubic 尺寸/位置过渡，末帧精确落位并收紧目标模式的 `min_size`。前端驱动保证原生窗口尺寸不抢在 WebView 绘制前面；`seamless=true`（渲染了自定义 / 预设背景时）会让 Rust 在过渡期间临时清除系统亚克力背板、前端临时给 `.app` 不透明底色与 8px 圆角，使 WebView 尚未画到的区域透明露出桌面而不是灰色空白带，过渡结束恢复背板。模式同时写入 `app_config_dir()/window-mode.json` 与 `localStorage`；冷启动时 Rust 先按 `window-mode.json` 定尺寸、装好材质再 `show()`，避免先亮大窗再缩成便签的闪跳。
 - 材质使用 Windows Acrylic：Win11 22H2+ 走系统背板（`DWMWA_SYSTEMBACKDROP_TYPE`，`window-vibrancy` 在该路径**忽略 tint**），Win10 走 `SetWindowCompositionAttribute`（tint 生效）。窗口 `transparent: true`，WebView 背景透明，CSS 只叠很薄的中性层；系统背板在窗口非激活时会退化成纯色，这是 Windows 的固定行为，因此 CSS 做**失焦双态**（激活态薄、失焦态实），不把"失焦发灰"当成 bug 追。
 - 外形交给系统：**不使用窗口区域**（微软明确使用 window region 的窗口永远无法被系统圆角），改为 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` + `DWMWA_BORDER_COLOR = COLOR_NONE` 显式 opt-in，配置保持 `shadow: false`：tao 的 undecorated shadow 会为客户区之外的阴影留 8px 非客户区，实测表现为内容四周一圈玻璃边框；而 DWM 本身会给保留框架样式的无边框窗口画系统阴影，所以关掉 tao 的 insets 反而同时拿到系统阴影、贴边内容和圆角。Win10 无该属性则保持直角。CSS 不再给外层画圆角（会与系统弧重影），圆角只用于内部卡片。
 - 托盘图标常驻：左键单击显示并聚焦窗口；菜单提供“显示便签 / 隐藏到托盘 / 立即校验 / 退出”。最小化与关闭都隐藏到托盘，只有“退出”销毁进程。
@@ -174,8 +195,16 @@ type ScanEvent =
 | `huge_batch_threshold` | `200_000` | 超大拷贝聚合阈值 |
 | `emit_window_ms` | `500` | 事件聚合窗口 |
 | `max_entries_per_root` | `500_000` | 单根条目上限，超限停止建树并提示 |
+| `exclude_patterns` | `[]` | 全局 glob 排除规则（≤64 条、每条 ≤200 字符），命中条目不进索引不发事件 |
 
-配置持久化到 Tauri `app_config_dir()/config.json`，采用“临时文件 + 原子替换”；`update_config` 先校验再落盘。修改 `roots`、缓冲区或 watcher 相关参数需要重启 watcher，其余参数热更新。
+配置持久化到 Tauri `app_config_dir()/config.json`，采用“临时文件 + 原子替换”；
+`update_config` 先校验再落盘。`exclude_patterns`、`stability_checks`、退避序列与各阈值
+均可热更新（批处理器保留未发出的窗口内容，不丢事件）。
+
+修改 `roots`、`max_entries_per_root` 或历史文件位置需要重启引擎：由
+`stop_scan` → `start_scan` 完成，设置面板会自动执行并提示。
+已被排除规则命中的条目不会因热更新而从索引移除——它们要等下一次全量校验才消失，
+避免热更新瞬间触发大规模删除判定。
 
 窗口背景属于纯前端外观偏好，**不进入 `ScanConfig`**：选择 / 模糊 / 透明度 / 遮罩 / 亮度 / 饱和度存 `localStorage`（`shareddir.widget.background`）；大窗裁剪、便签显示方式（`auto` / `custom`）与便签选区存 `shareddir.widget.background.crop`（归一化 0–1 坐标，缺省 / 损坏回退自动）；自定义图片存 `IndexedDB`（`shareddir-widget-background` / `images` / `custom`，记录可带 `width` / `height` 像素尺寸供比例换算）。裁剪不参与扫描、不经过 `update_config`，也不会随配置导出或上传；新换图 / 移除图片 / 恢复默认会回到全部自动取景。
 
@@ -193,6 +222,11 @@ type ScanEvent =
 | 大拷贝（> 200 000 条目） | 合并为一条“大规模写入”聚合事件 |
 | 全量校验与增量冲突 | 全量期间暂停增量删除判定，以全量结果为准 |
 | 单根条目超限 | 停止建树，UI 提示缩小范围或配置目录白名单 |
+| 全量校验也命中骤降 | 不直接判删：缺失条目记入候选，扫描结束后逐条 re-stat，只有明确“不存在”才上报删除 |
+| 通知不支持 / 启动失败 | 该根标为 `PollOnly`（粘滞），UI 明示“仅轮询”；全量校验成功**不清除**该标记，只有重建 watcher 成功才恢复 |
+| watcher 通道满 | watcher 侧丢弃该提示并补发 `Untrusted`，引擎随后做一次全量校验；通知线程绝不阻塞在发送上 |
+| 暂停 | 不做增量补扫与定时全量；watcher 仍可累积脏目录，恢复时强制补一次全量，避免漏报 |
+| 变更历史写入失败 | 只记录错误供诊断，不阻塞事件流；文件按行数滚动压缩（上限 5 000 行） |
 
 ## 9. 里程碑
 

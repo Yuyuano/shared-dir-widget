@@ -140,6 +140,22 @@ fn open_path(path: String, action: String) -> Result<(), String>;
 - `action` 只接受 `open` / `run` / `reveal`；`open` 与 `run` 都通过 `ShellExecuteW("open")` 交给系统关联程序（`.exe` 即直接运行），`reveal` 调 `explorer.exe`（文件用 `/select,`，目录直接打开）。
 - 校验与 `browse_dir` 相同；目标不存在返回 `Err`；前端不得自行拼 `cmd`/`explorer` 命令行或调用 shell 插件。
 
+### 扩展命令（暂停 / 诊断 / 历史 / 配置）
+
+| 命令 | 用途 | 备注 |
+|---|---|---|
+| `set_paused(paused)` | 暂停 / 恢复 | 暂停时不做增量补扫与定时校验；重启引擎后由 `AppState` 恢复 |
+| `get_history(limit)` | 读取持久化历史 | 引擎未启动也可用，直接读 JSONL |
+| `clear_history()` | 清空历史文件 | 引擎在跑时走引擎句柄，避免文件被写回 |
+| `probe_roots(roots)` | 可达性预检 | `spawn_blocking`，绝不阻塞 UI |
+| `export_config()` / `import_config(payload)` | 配置分享 | 带 `format` + `version`，拒绝未知格式与更高版本 |
+| `get_autostart()` / `set_autostart(enabled)` | 开机自启 | HKCU Run，无需管理员 |
+
+`open_path` / `browse_dir` 已改为 `async`：校验（含 `canonicalize`）与 IO 在同一个
+`spawn_blocking` 任务里完成；`open_path` 在真正打开前会再解析一次真实路径并在
+根内复核，缩小“校验后被替换成越界链接”的窗口。`explorer /select` 用独立参数传入，
+不做字符串拼接，避免参数注入。
+
 ## 4. 配置
 
 ```rust
@@ -177,6 +193,15 @@ pub struct ScanConfig {
 - 原子写：同目录写 `config.json.tmp` → `fsync` → `rename` 覆盖（Windows 上 Rust `fs::rename` 使用替换语义）；失败保留旧文件。
 - 损坏恢复：解析失败时备份为 `config.json.bak.<timestamp>`，加载默认配置并写回；诊断页提示。
 - 兼容性：`#[serde(default)]` 容忍缺字段；未知字段忽略；`schema_version` 升级时提供迁移函数，不静默丢配置。
+
+## 4.1 插件、单实例与窗口位置
+
+- `tauri-plugin-single-instance`：第二个进程直接退出并把已有窗口带到前台，
+  避免同一共享被两个进程重复监控、出现两套托盘与双倍通知；
+- `tauri-plugin-autostart`：自启参数带 `--hidden`，启动时静默驻留托盘；
+- `tauri-plugin-notification`：窗口不在前台且未暂停时才发通知，按类型可关；
+- 窗口位置写入 `app_config_dir()/window-position.json`，退出与关闭时保存，
+  启动时恢复；明显越界的坐标丢弃并回落到居中。
 
 ## 5. Tauri v2 配置、窗口效果与托盘
 
@@ -219,7 +244,7 @@ pub struct ScanConfig {
 
 - **窗口效果**：使用 Windows Acrylic。`transparent: true` 是前提；`main.rs` 在窗口创建后显式 `set_effects(Effect::Acrylic)`，避免只依赖配置初始化时序。WebView 必须保持透明背景，CSS 只叠很薄的中性层（激活态约 0.22 不透明度）。注意两条系统行为：① Win11 22H2+ 走 `DWMWA_SYSTEMBACKDROP_TYPE`，`window-vibrancy` 会**忽略 tint**，配色只能由 CSS 负责，tint 仅在 Win10 的 SWCA 路径生效；② 窗口非激活时系统背板会退化成纯色，所以 CSS 必须做失焦双态（`data-active`），不能把"失焦发灰"当 bug 追。主题变化时在 `WindowEvent::ThemeChanged` 重设背板。
 - **圆角**：外形交给系统，**不要用窗口区域**——微软文档明确"使用 window region 的应用永远无法被系统圆角"，而且 GDI 区域是 1-bit 硬裁（锯齿 + 丢系统阴影）。正确做法：`DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` 显式 opt-in，再设 `DWMWA_BORDER_COLOR = COLOR_NONE` 去掉系统细边；配置保持 `shadow: false`：tao 的 undecorated shadow 会为阴影留出客户区之外的 8px 非客户区（实测是一圈玻璃边框），而 DWM 会给保留框架样式的无边框窗口自动画系统阴影，关掉 insets 才能同时得到"系统阴影 + 内容贴边 + 系统圆角"。Win10 没有该属性，保持直角即可。CSS 不再给窗口外层画圆角（会与系统弧重影），圆角只用于内部卡片。
-- **双模式尺寸**：`note` 340×430、`large` 760×560。切换走自定义命令 `set_window_mode(mode, animate)`：先放宽 `min_size` 到全局下限，再以 200ms ease-out-cubic 逐帧改尺寸，落位后收紧目标模式的 `min_size`，并把窗口夹回当前显示器工作区；`animate=false` 直接落位（冷启动对齐 / `prefers-reduced-motion`）。模式写入 `app_config_dir()/window-mode.json`（Rust，冷启动 `show()` 前定尺寸）与 `localStorage`（前端渲染）。前端不再直接调 `setMinSize` / `setSize`，capability 也就不需要 `allow-set-size` / `allow-set-min-size`。
+- **双模式尺寸**：`note` 340×430、`large` 760×560。切换分两步：`set_window_mode(mode, animate, seamless)` 保存模式、放宽 `min_size` 到全局下限、计算夹回工作区后的目标位置；`animate=true` 时返回过渡令牌，由前端 requestAnimationFrame 逐帧调用 `step_window_mode(token, progress)` 推进 200ms ease-out-cubic 尺寸 / 位置过渡，末帧精确落位、收紧目标模式的 `min_size` 并恢复背板。`animate=false` 直接落位并返回 0（冷启动对齐 / `prefers-reduced-motion`）。`seamless=true`（渲染了自定义 / 预设背景时）会在过渡期间临时 `set_effects(None)` 清除系统亚克力背板，让 WebView 尚未画到的区域透明露出桌面，避免灰色空白带；前端对应给 `.app` 加 `data-seamless-resize` 的实心主题底色与 8px 圆角。窗口隐藏 / 重新显示、关闭到托盘时会先把未完成的过渡直接落位并恢复背板。模式写入 `app_config_dir()/window-mode.json`（Rust，冷启动 `show()` 前定尺寸）与 `localStorage`（前端渲染）。前端不再直接调 `setMinSize` / `setSize`，capability 也就不需要 `allow-set-size` / `allow-set-min-size`。
 - **无任务栏按钮**：`skipTaskbar: true`；窗口不提供原生标题栏，所有窗口动作由 React `TitleBar` 发出。最小化与关闭都隐藏到托盘，托盘图标常驻。
 - **托盘**：`tauri` 打开 `tray-icon` feature；`main.rs` 用 `TrayIconBuilder` 建托盘，菜单含“显示便签 / 隐藏到托盘 / 立即校验 / 退出”，左键单击显示并聚焦窗口；只有“退出”调用 `app.exit(0)`。
 - **关闭拦截**：`on_window_event` 捕获 `CloseRequested`，`api.prevent_close()` 后 `window.hide()`；不要在这里 `stop_scan`，隐藏窗口期间监控应继续运行。

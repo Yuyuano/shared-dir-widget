@@ -150,6 +150,24 @@ pub enum ScanState {
     Idle,
 }
 
+/// 根的信号来源模式：实时通知 or 降级轮询。
+///
+/// `PollOnly` 表示通知不可用（共享不支持、启动失败、句柄反复失效），此时只有
+/// 定时全量校验能发现变更，UI 必须明示，且不能把该根当作“实时可信”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SignalMode {
+    #[default]
+    Notify,
+    PollOnly,
+}
+
+impl SignalMode {
+    pub fn is_poll_only(self) -> bool {
+        matches!(self, Self::PollOnly)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootStatus {
@@ -160,6 +178,20 @@ pub struct RootStatus {
     pub pending: usize,
     pub last_full_scan_at: Option<String>,
     pub next_retry_secs: Option<u64>,
+    /// 当前信号来源：实时通知或降级轮询。
+    pub signal_mode: SignalMode,
+    /// 因通知不可用 / 启动失败而处于降级模式的累计次数（诊断用）。
+    pub degraded_count: u64,
+    /// 因目录读取失败或条目骤降而跳过的删除判定次数。
+    pub skipped_deletes: u64,
+    /// 目录读取失败次数。
+    pub readdir_failures: u64,
+    /// 通知缓冲区溢出 / 解析失败次数。
+    pub untrusted_count: u64,
+    /// 最近一次全量校验耗时（毫秒）。
+    pub last_scan_ms: Option<u64>,
+    /// 被容量上限淘汰、从未上报的 Pending 路径数（全引擎累计，按根无法精确归属）。
+    pub pending_dropped: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -170,6 +202,8 @@ pub struct ScanStatus {
     pub total_entries: usize,
     pub pending_count: usize,
     pub detail: Option<String>,
+    /// 是否处于用户暂停状态（暂停时不做增量补扫与定时全量校验）。
+    pub paused: bool,
 }
 
 impl ScanStatus {
@@ -204,6 +238,9 @@ pub enum ScanEvent {
     Removed {
         root: String,
         paths: Vec<String>,
+        /// 与 `paths` 一一对应的目录标记；旧前端可忽略该可选字段。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_dir: Option<Vec<bool>>,
     },
     Moved {
         root: String,
@@ -238,7 +275,7 @@ impl ScanEvent {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeDto {
     pub kind: String,

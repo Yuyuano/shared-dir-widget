@@ -56,6 +56,8 @@ pub struct ScanConfig {
     pub huge_batch_threshold: usize,
     pub emit_window_ms: u64,
     pub max_entries_per_root: usize,
+    /// 全局排除规则（glob，大小写不敏感）。命中相对路径的条目既不进索引也不发事件。
+    pub exclude_patterns: Vec<String>,
 }
 
 impl Default for ScanConfig {
@@ -70,6 +72,7 @@ impl Default for ScanConfig {
             huge_batch_threshold: default_huge_batch_threshold(),
             emit_window_ms: default_emit_window_ms(),
             max_entries_per_root: default_max_entries_per_root(),
+            exclude_patterns: Vec::new(),
         }
     }
 }
@@ -131,6 +134,11 @@ impl ScanConfig {
         if self.max_entries_per_root < 1_000 || self.max_entries_per_root > 5_000_000 {
             errors.push("maxEntriesPerRoot must be within 1000..=5000000".to_string());
         }
+        // 排除规则：逐条编译，非法规则直接拒绝保存，避免“存了但不生效”。
+        let (_, pattern_errors) = crate::exclude::ExcludeRules::compile(&self.exclude_patterns);
+        for error in pattern_errors {
+            errors.push(format!("excludePatterns: {error}"));
+        }
 
         for (index, root) in self.roots.iter().enumerate() {
             if normalize_root(&root.to_string_lossy()).is_err() {
@@ -173,12 +181,28 @@ impl ScanConfig {
         Ok(config)
     }
 
+    /// 配置用于运行中的引擎热更新：保留现有 roots（根集合变更必须重启引擎），
+    /// 只接受阈值类字段的变化。
+    pub fn for_start_or_keep_roots(self, current: &ScanConfig) -> Result<Self, ConfigError> {
+        let mut config = self.normalized()?;
+        if config.roots.is_empty() {
+            // 空 roots 是合法配置（尚未配置），但运行中的引擎必须保留原根。
+            config.roots = current.roots.clone();
+        }
+        Ok(config)
+    }
+
     pub fn backoff_sequence(&self) -> Vec<u64> {
         if self.offline_backoff.is_empty() {
             default_offline_backoff()
         } else {
             self.offline_backoff.clone()
         }
+    }
+
+    /// 编译后的排除规则（每条调用都会重新编译；调用方应在配置变更时缓存）。
+    pub fn exclude_rules(&self) -> crate::exclude::ExcludeRules {
+        crate::exclude::ExcludeRules::compile(&self.exclude_patterns).0
     }
 }
 
@@ -309,5 +333,41 @@ mod tests {
             load_config(&dir.path().join("missing.json")).unwrap(),
             ScanConfig::default()
         );
+    }
+
+    #[test]
+    fn exclude_patterns_are_validated_and_optional() {
+        // 旧配置没有该字段：默认空列表，反序列化不受影响。
+        let legacy = r#"{"roots":[],"pollFullIntervalSecs":300}"#;
+        let config: ScanConfig = serde_json::from_str(legacy).unwrap();
+        assert!(config.exclude_patterns.is_empty());
+        config.validate().unwrap();
+
+        // 合法规则通过。
+        let config = ScanConfig {
+            exclude_patterns: vec!["*.tmp".into(), "node_modules\\**".into()],
+            ..ScanConfig::default()
+        };
+        config.validate().unwrap();
+
+        // 非法规则被拒绝。
+        let config = ScanConfig {
+            exclude_patterns: vec!["[unclosed".into()],
+            ..ScanConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("excludePatterns"));
+    }
+
+    #[test]
+    fn normalized_config_keeps_exclude_patterns() {
+        let config = ScanConfig {
+            roots: vec![PathBuf::from("\\\\server\\share")],
+            exclude_patterns: vec!["*.tmp".into()],
+            ..ScanConfig::default()
+        };
+        let normalized = config.normalized().unwrap();
+        assert_eq!(normalized.exclude_patterns, vec!["*.tmp".to_string()]);
+        assert_eq!(normalized.exclude_rules().len(), 1);
     }
 }

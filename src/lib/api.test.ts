@@ -14,6 +14,7 @@ import {
   rescanNow,
   setWindowMode,
   startScan,
+  stepWindowMode,
   updateConfig,
 } from './api';
 
@@ -100,16 +101,28 @@ describe('命令封装', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('rescan_now', { root: null });
   });
 
-  it('set_window_mode 传 mode 与 animate', async () => {
-    mocks.invoke.mockResolvedValue(undefined);
+  it('set_window_mode 传 mode / animate / seamless，并透传过渡令牌', async () => {
+    mocks.invoke.mockResolvedValue(3);
 
-    await setWindowMode('note', false);
-    expect(mocks.invoke).toHaveBeenCalledWith('set_window_mode', { mode: 'note', animate: false });
+    await expect(setWindowMode('note', false)).resolves.toBe(3);
+    expect(mocks.invoke).toHaveBeenCalledWith('set_window_mode', {
+      mode: 'note',
+      animate: false,
+      seamless: false,
+    });
 
-    await setWindowMode('large', true);
+    await setWindowMode('large', true, true);
     expect(mocks.invoke).toHaveBeenLastCalledWith('set_window_mode', {
       mode: 'large',
       animate: true,
+      seamless: true,
     });
+  });
+
+  it('step_window_mode 传 token 与 progress', async () => {
+    mocks.invoke.mockResolvedValue(undefined);
+
+    await stepWindowMode(7, 0.5);
+    expect(mocks.invoke).toHaveBeenCalledWith('step_window_mode', { token: 7, progress: 0.5 });
   });
 });

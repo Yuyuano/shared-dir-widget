@@ -35,6 +35,7 @@ import {
   MAX_BACKGROUND_DATA_URL_LENGTH,
   MAX_BACKGROUND_IMAGE_BYTES,
   deleteBackgroundImage,
+  hasVisibleBackdrop,
   isBackgroundChoice,
   isBackgroundDataUrl,
   loadBackgroundImage,
@@ -153,6 +154,39 @@ describe('背景预设与常量契约', () => {
     for (const value of ['', 'DEFAULT', 'neon', ' custom', 'mist ', null, undefined, 1, {}, ['mist']]) {
       expect(isBackgroundChoice(value)).toBe(false);
     }
+  });
+});
+
+describe('hasVisibleBackdrop：判断是否渲染背景层（缩放无缝模式）', () => {
+  it('默认材质与透明度 100% 不渲染背景层', () => {
+    expect(hasVisibleBackdrop(DEFAULT_BACKGROUND_SETTINGS, VALID_IMAGE)).toBe(false);
+    expect(
+      hasVisibleBackdrop(
+        { ...DEFAULT_BACKGROUND_SETTINGS, choice: 'mist', transparency: 100 },
+        VALID_IMAGE,
+      ),
+    ).toBe(false);
+  });
+
+  it('内置氛围在透明度 < 100 时渲染背景层', () => {
+    expect(hasVisibleBackdrop({ ...DEFAULT_BACKGROUND_SETTINGS, choice: 'aurora' }, null)).toBe(
+      true,
+    );
+    expect(
+      hasVisibleBackdrop(
+        { ...DEFAULT_BACKGROUND_SETTINGS, choice: 'lake', transparency: 99 },
+        null,
+      ),
+    ).toBe(true);
+  });
+
+  it('自定义图片需要合法图片记录与 data URL', () => {
+    const custom = { ...DEFAULT_BACKGROUND_SETTINGS, choice: 'custom' as const };
+    expect(hasVisibleBackdrop(custom, null)).toBe(false);
+    expect(
+      hasVisibleBackdrop(custom, { dataUrl: 'url(javascript:alert(1))', name: 'bad.png' }),
+    ).toBe(false);
+    expect(hasVisibleBackdrop(custom, VALID_IMAGE)).toBe(true);
   });
 });
 

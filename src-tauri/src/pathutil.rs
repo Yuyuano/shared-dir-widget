@@ -17,6 +17,9 @@ pub enum PathError {
     Relative(String),
     #[error("invalid path: {0}")]
     Invalid(String),
+    /// 路径包含 `..`：内部与对外 API 都不接受，避免越出已配置根。
+    #[error("path must not contain `..`: {0}")]
+    ParentDir(String),
 }
 
 /// Normalize user/config input into the canonical display form.
@@ -40,6 +43,14 @@ pub fn normalize_root(input: &str) -> Result<PathBuf, PathError> {
     let path = PathBuf::from(&text);
     if !path.is_absolute() {
         return Err(PathError::Relative(raw.to_string()));
+    }
+
+    // `..` 一律拒绝：规范化后仍可能通过 `join` 逃出根目录，内部与 IPC 都不接受。
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(PathError::ParentDir(raw.to_string()));
     }
 
     // Trim trailing separators but keep "C:\" and "\\server\share".
@@ -101,9 +112,43 @@ pub fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    // 与 `fold_path` 保持一致：两边都用 Unicode 小写折叠，避免非 ASCII 路径在
+    // “索引键折叠”与“根归属判断”之间出现不一致。
     a.as_os_str()
         .to_string_lossy()
-        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        .to_lowercase()
+        .eq(&b.as_os_str().to_string_lossy().to_lowercase())
+}
+
+/// 通知里相对路径中的单个名称是否可安全地 `join` 到根下。
+///
+/// `FILE_NOTIFY_INFORMATION` 由服务端提供，理论上可能返回绝对路径、`..` 或
+/// 盘符前缀；这类名称绝不能参与索引写入或目录枚举，否则会越出已配置的根。
+pub fn is_safe_child_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    // 名称必须是单段：出现分隔符说明这是相对路径，交给调用方逐段校验。
+    !name.contains(['\\', '/'])
+}
+
+/// 校验通知里的相对路径（可能含 `\` 分隔的多段）是否仍位于根内。
+///
+/// 规则：非空、不是绝对路径（无前导分隔符、无盘符）、每段都不是 `.` / `..`、
+/// 不含 `:`（盘符或可变数据流）。通过校验后 `parent.join(relative)` 不会逃出根。
+pub fn is_safe_relative_path(relative: &str) -> bool {
+    if relative.is_empty() {
+        return false;
+    }
+    let text = relative.replace('/', "\\");
+    if text.starts_with('\\') || text.starts_with("\\\\") {
+        return false;
+    }
+    if text.contains(':') {
+        return false;
+    }
+    text.split('\\')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 pub fn is_within(path: &Path, base: &Path) -> bool {

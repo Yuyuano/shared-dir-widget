@@ -2,7 +2,7 @@
 import { memo } from 'react';
 import type { ScanState } from '../lib/events';
 import { OfflineBanner } from './OfflineBanner';
-import { RefreshIcon, SettingsIcon } from './icons';
+import { PauseIcon, PlayIcon, RefreshIcon, SettingsIcon } from './icons';
 
 const STATUS_LABEL: Record<ScanState, string> = {
   online: '在线',
@@ -19,6 +19,9 @@ export interface StatusBarProps {
   canRescan: boolean;
   rootCount?: number;
   compact?: boolean;
+  /** 是否处于暂停状态（暂停时按钮显示“恢复”，状态点走 idle 样式）。 */
+  paused?: boolean;
+  onTogglePause?: () => void;
   onRescan: () => void;
   onMarkRead: () => void;
   onOpenSettings: () => void;
@@ -32,17 +35,23 @@ export const StatusBar = memo(function StatusBar({
   canRescan,
   rootCount,
   compact = false,
+  paused = false,
+  onTogglePause,
   onRescan,
   onMarkRead,
   onOpenSettings,
 }: StatusBarProps) {
   const unreadText = unread > 99 ? '99+' : String(unread);
+  const effectiveStatus = paused ? 'idle' : status;
   return (
     <section className="statusbar" aria-label="监控状态">
       <div className="statusbar__row">
-        <span className={`statusbar__dot statusbar__dot--${status}`} aria-hidden="true" />
+        <span
+          className={`statusbar__dot statusbar__dot--${effectiveStatus}`}
+          aria-hidden="true"
+        />
         <span className="statusbar__label" role="status" aria-live="polite">
-          {STATUS_LABEL[status]}
+          {paused ? '已暂停' : STATUS_LABEL[status]}
         </span>
         {detail !== null && detail.trim() !== '' ? (
           <span className="statusbar__detail" title={detail}>
@@ -66,6 +75,18 @@ export const StatusBar = memo(function StatusBar({
         ) : null}
         {compact ? null : (
           <>
+            {onTogglePause !== undefined ? (
+              <button
+                type="button"
+                className={`icon-btn${paused ? ' is-active' : ''}`}
+                onClick={onTogglePause}
+                aria-label={paused ? '恢复提醒' : '暂停提醒'}
+                aria-pressed={paused}
+                title={paused ? '恢复提醒' : '暂停提醒'}
+              >
+                {paused ? <PlayIcon size={14} /> : <PauseIcon size={14} />}
+              </button>
+            ) : null}
             <button
               type="button"
               className={`icon-btn${rescanning ? ' is-spinning' : ''}`}

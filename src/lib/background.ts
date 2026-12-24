@@ -384,6 +384,21 @@ export function validateBackgroundFile(file: Pick<File, 'name' | 'type' | 'size'
 }
 
 /**
+ * 当前设置是否会渲染出覆盖窗口的 `BackgroundBackdrop` 图层
+ * （与 `BackgroundBackdrop` 的提前 return 条件保持一致）。
+ */
+export function hasVisibleBackdrop(
+  settings: BackgroundSettings,
+  image: StoredBackgroundImage | null,
+): boolean {
+  if (settings.choice === 'default' || settings.transparency >= 100) return false;
+  if (settings.choice === 'custom') {
+    return image !== null && isBackgroundDataUrl(image.dataUrl);
+  }
+  return true;
+}
+
+/**
  * 严格校验背景图片 data URL：
  * 仅接受 `data:image/(png|jpeg|jpg|webp|gif|bmp|x-ms-bmp);base64,<合法 base64>`；
  * 拒绝 SVG、非 base64、带空白 / 非法填充的载荷，字符串长度不超过约 12 MB，

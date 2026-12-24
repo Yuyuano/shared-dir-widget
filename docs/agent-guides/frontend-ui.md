@@ -59,20 +59,20 @@ src/
 - **间距与圆角**：4px 基线；窗口 14px、卡片 9px、控件 6px、胶囊 999px。行高 31–40px，标题栏 40px，状态条 31px，底部 25px。
 - **颜色**：中性层 + 单一强调色（Light `#0078D4`，Dark `#60CDFF`）；语义色只用于类型/状态（新增绿、修改琥珀、删除红、移动蓝），不允许只靠颜色传达含义。
 - **密度**：每条变更一行主信息 + 一行弱化元信息；复制等动作 hover/focus 才出现；批量事件折叠成 31px 汇总行。避免每条变更一张大卡片。
-- **动效**：新变更入场 420ms（淡入 + 上移 6px + 语义色高亮衰减）、设置抽屉 160ms、模式切换 200ms（Rust 逐帧改窗口尺寸）；状态点 pulse 1.2s；尊重 `prefers-reduced-motion`。单批新增 > 8 条时不播逐条动画。
+- **动效**：新变更入场 420ms（淡入 + 上移 6px + 语义色高亮衰减）、设置抽屉 160ms、模式切换 200ms（前端按 rAF 逐帧推进 Rust 窗口尺寸）；状态点 pulse 1.2s；尊重 `prefers-reduced-motion`。单批新增 > 8 条时不播逐条动画。
 - **深/浅色**：跟随系统 `prefers-color-scheme`；两套 token 都需通过可读性检查（正文对比度 ≥ 4.5:1）。
 
 ### 1.2 双模式、检索、浏览与摘要栏
 
 - **note**：340×430 只读便签。只保留标题栏、状态条和变更流；设置、检索、右键文件操作全部隐藏，复制按钮也隐藏。用于常驻提醒。
 - **large**：760×560 主界面。顶部“变更 / 浏览”页签 + 检索框；左侧内容区，右侧 270px“最近变更 / 共享目录”摘要栏；设置面板只在此模式打开。
-- **模式切换**：`useWindowMode` 调 Rust 命令 `set_window_mode(mode, animate)` 改窗口尺寸与 min_size，模式持久化到 localStorage（Rust 另存 `window-mode.json` 供冷启动定尺寸）；切换为 note 时关闭设置、清空检索和右键菜单。默认进入 large，用户可收起为便签。
+- **模式切换**：`useWindowMode` 先让 React 完成新形态首帧绘制（double rAF），再调 Rust `set_window_mode(mode, animate, seamless)` 拿过渡令牌，随后每帧等上一帧绘制完成后调 `step_window_mode(token, progress)` 推进 200ms ease-out-cubic 尺寸与位置过渡；模式持久化到 localStorage（Rust 另存 `window-mode.json` 供冷启动定尺寸）。渲染了自定义 / 预设背景时传 `seamless=true`：Rust 过渡期间临时清除系统亚克力背板，App 用 `data-seamless-resize` 给 `.app` 实心主题底色和 8px 圆角，WebView 尚未画到的区域透明露出桌面而不是灰色空白带；过渡结束恢复背板。切换为 note 时关闭设置、清空检索和右键菜单。默认进入 large，用户可收起为便签。
 - **摘要栏**：`RecentPanel` 只做展示，不调 `invoke`：状态（复用状态文案 + 未读胶囊）、今日新增/修改/删除/移动计数、共享目录列表、最近 5 条变更（单击打开、右键菜单）。**后端没有 per-root 状态，摘要栏不得伪造**，离线只在全局层级表达。
 - **新变更入场**：时间线里新到的条目播一次 420ms 入场动画（淡入 + 上移 6px + 语义色高亮衰减），让人注意到新变化；同批新增 > 8 条时整批不播（大拷贝防抖）。首次挂载只登记不播，`prefers-reduced-motion` 下全关。
 - **检索**：`useFileSearch` 做 180ms 防抖并丢弃过期响应；结果只来自内存索引（路径/名称，不读内容）。`Ctrl+K` 聚焦，`Esc` 清空。引擎未运行时展示错误，不伪造结果。
 - **文件浏览**：`FileBrowser` 调 `browse_dir` 读取真实目录，面包屑 + 上一级 + 刷新；目录单击进入，文件双击打开。多根时点击面包屑根名循环切换根（暂用轻量切换，不额外占工具栏空间）。
 - **右键菜单**：`ContextMenu` 提供“打开 / 运行”（`open_path(action=open|run)`）、“在资源管理器中显示”（`reveal`）、“复制路径”。只在 large 模式启用；note 模式保持只读。所有路径由后端再次校验在根内，前端不拼 shell 命令。
-- **动效边界**：模式切换由 Rust 逐帧补间 200ms（不是整窗 CSS 缩放）；自定义裁剪图层的形态切换用 180ms 淡入配合（见 §1.3），不再用 JS 逐帧重排背景；列表行、菜单用 120–560ms 的克制过渡；`prefers-reduced-motion` 下关闭 pulse、入场动画、尺寸补间与背景交叉过渡（直接落位）。
+- **动效边界**：模式切换由前端 requestAnimationFrame 逐帧推进 Rust 尺寸 / 位置过渡 200ms（不是整窗 CSS 缩放），避免原生窗口抢在 WebView 绘制前面；自定义裁剪图层的形态切换用 180ms 淡入配合（见 §1.3），不再用 JS 逐帧重排背景；列表行、菜单用 120–560ms 的克制过渡；`prefers-reduced-motion` 下关闭 pulse、入场动画、尺寸补间与背景交叉过渡（直接落位）。
 
 ### 1.3 自定义背景
 
@@ -83,11 +83,23 @@ src/
 - **入口与生效**：设置抽屉顶部的“窗口背景”区域，预览右侧为选项和图片操作，下方为 5 个调节滑杆；修改即时预览并自动保存，独立于监控配置表单的“保存 / 取消”。“恢复默认”重置为默认材质及全部默认参数（0 / 0 / 55 / 100 / 100）并清空裁剪（保留已上传图片）；“移除图片”才真正删除 IndexedDB 记录，当前为 `custom` 时回退默认材质，否则保留原预设。预览上方可切换“大窗 / 便签”形态，预览框宽高比随形态变化（760:560 / 340:430），并按当前形态渲染对应裁剪选区，这样便签自定义区域在设置里也能准确预览。
 - **图片约束**：单张 ≤ 8 MB；仅接受 JPG / JPEG / PNG / WebP / GIF / BMP，明确拒绝 SVG 与其它类型。除 MIME / 扩展名外，读取后还校验 PNG / JPEG / GIF / WebP / BMP 文件签名，改名伪装的 SVG 或损坏字节会被拒绝；合法图片读取为 `data:` URL 后存入 IndexedDB，不经过 Rust、不上传网络。裁剪编辑器在 `<img>` `onLoad` 时记录 `naturalWidth / naturalHeight` 并在应用裁剪时随图片记录保存（`width` / `height` 为可选正整数、≤ 1,000,000，旧记录可缺省）；缺尺寸时便签自动取景回退整图 `cover`，不崩溃。图片读取 / 写入失败、记录损坏或 `custom` 但图片缺失时显式提示并回退默认材质（设置打开时在区域顶部展示，设置关闭时在 App 顶部错误条展示），不阻塞挂件主流程。
 - **持久化**：偏好（仅 `{version, choice, blur, transparency, dim, brightness, saturation}`）写 `localStorage` 键 `shareddir.widget.background`；裁剪写独立键 `shareddir.widget.background.crop`（只含 `large / noteMode / note`，解析归一化、损坏回退默认）；图片写 IndexedDB 库 `shareddir-widget-background`、store `images`、key `custom`（记录 `{dataUrl, name, width?, height?}`）。`localStorage` 写失败只在本次会话生效并提示；`IndexedDB` 不可用时允许浏览预设，选图时报可读错误。它不进入 `ScanConfig`，不经过 `update_config`。
-- **裁剪渲染与流畅过渡**：无裁剪时仍走原来的单图层 CSS `cover`（模式切换时浏览器逐帧重算，保持原来自动缩小的观感）。有裁剪时 `BackgroundBackdrop` 渲染两张同源图层（`data-crop-layer='large' | 'note'`）并由 `data-mode` 控制：当前图层 `z-index:1` 用 180ms 淡入覆盖仍保持不透明的旧图层，180ms 后才隐藏旧层——避免对称交叉淡入淡出造成两层同时半透明、透出底色的闪暗。裁剪层的 `background-size` / `background-position` 用 `cqw / cqh` 容器单位与归一化选区计算（`.app__backdrop` 是 `container-type: size` 的尺寸容器），所以 200ms 窗口尺寸补间期间由 CSS 每帧重算，不用 JS 逐帧写样式；非激活图层 `visibility: hidden` 不参与栅格化。记录里有图片 `width/height` 时（`--bg-image-aspect` + `app__backdrop__art--aspect-fit`），窗口被手动拖成非标准宽高比也按选区中心等比 `cover`（`Sx = max(W / w, H × imageAspect / h)`），不拉伸；标准窗口比例下两条分支相等，与精确选区映射一致。选区贴到图片边缘时没有更多像素可溢出，模糊由透明底自然过渡。`prefers-reduced-motion` 下关闭所有图层过渡和设置区入场动画。
+- **裁剪渲染与流畅过渡**：无裁剪时仍走原来的单图层 CSS `cover`（模式切换时浏览器逐帧重算，保持原来自动缩小的观感）。有裁剪时 `BackgroundBackdrop` 渲染两张同源图层（`data-crop-layer='large' | 'note'`）并由 `data-mode` 控制：当前图层 `z-index:1` 用 180ms 淡入覆盖仍保持不透明的旧图层，180ms 后才隐藏旧层——避免对称交叉淡入淡出造成两层同时半透明、透出底色的闪暗。裁剪层的 `background-size` / `background-position` 用 `cqw / cqh` 容器单位与归一化选区计算（`.app__backdrop` 是 `container-type: size` 的尺寸容器），所以 200ms 窗口尺寸补间期间由 CSS 每帧重算，不用 JS 逐帧写样式；自定义 / 预设背景在缩放期间由 Rust 临时清除亚克力背板（`seamless`），未绘制区域透明露出桌面，不出现灰色空白带；非激活图层 `visibility: hidden` 不参与栅格化。记录里有图片 `width/height` 时（`--bg-image-aspect` + `app__backdrop__art--aspect-fit`），窗口被手动拖成非标准宽高比也按选区中心等比 `cover`（`Sx = max(W / w, H × imageAspect / h)`），不拉伸；标准窗口比例下两条分支相等，与精确选区映射一致。选区贴到图片边缘时没有更多像素可溢出，模糊由透明底自然过渡。`prefers-reduced-motion` 下关闭所有图层过渡和设置区入场动画。
 - **裁剪可访问性**：目标切换用带 `aria-pressed` 的按钮；便签方式是原生单选框；选区框 `role="group"`、可聚焦并带中文 `aria-label` / 提示说明，键盘可移动与缩放；手柄仅鼠标增强（`aria-hidden`），键盘路径不依赖手柄；另有读数文案展示左 / 上 / 宽 / 高百分比；图片解码失败显示 `role="alert"` 并禁用应用。
 - **预览与安全**：设置面板会在区域左侧展示与真实窗口相同结构的小预览（含 5 个自定义参数与示例文字；透明到 100% 时露出默认材质近似），因为打开设置会遮住整窗；只把严格校验过的图片 `data:` URL 拼入 CSS / `src`，禁止 `dangerouslySetInnerHTML`。文件名仅作文本展示并清洗 / 限长。沿用现有 CSP（`img-src 'self' data:`、`style-src 'self' 'unsafe-inline'`），不新增 capability、`fs` / `shell` 权限、asset protocol 或远程资源。
 - **可访问性**：背景选项为带 `aria-pressed` 的按钮，选中态同时用描边与对勾表达；文件输入有可访问标签；滑杆为原生 range、键盘可调并显示当前数值；错误使用 `role="alert"`，保存中状态为 `aria-live="polite"`；`prefers-reduced-motion` 下不新增持续动画。
 
+
+### 1.4 新增面板与入口
+
+- **诊断页签**（`DiagnosticsPanel`）：按根展示信号模式、条目 / 待确认、最近校验与耗时、
+  下次重试、跳过删除、读取失败、通知异常、降级次数、Pending 淘汰数；每根可单独“校验”，
+  面板底部提供“检测可达性”。只在面板打开时每 3 s 轮询 `get_status`。
+- **暂停**：状态条上的暂停按钮与托盘“暂停提醒”共用 `set_paused`；暂停时状态点走 idle
+  样式、文案显示“已暂停”，恢复时会强制补一次全量校验。
+- **时间线筛选与导出**（`TimelineToolbar`）：按类型 chip + 按根下拉筛选，CSV 导出带 BOM。
+- **设置扩展**：排除规则文本框、桌面通知开关（总开关 + 三类细分）、开机自启、
+  可达性预检、配置导入 / 导出、清除变更历史。
+- **右键**：“忽略此类文件”只把规则写进草稿并打开设置，必须用户确认后保存。
 
 ## 2. 状态模型
 
@@ -149,6 +161,20 @@ useEffect(() => {
 - 不要在 render 阶段调用 `invoke`/`listen`；不要忘记处理 Promise 拒绝（离线、权限、窗口关闭）。
 - 事件 reducer 必须是纯函数，未知 `type` 忽略并计数，不能让异常冒泡导致监听器失效。
 
+## 3.1 启动失败的显式状态
+
+`useScanEvents` 把启动阶段失败分为 `listen` / `config` / `start` 三类暴露给 App：
+
+- App 在 `failure !== null` 时渲染“监控未能启动 + 重试启动”，而不是停在骨架屏；
+- `start_scan` 失败会把乐观设置的 `indexing` 回退成 `idle`，避免永远显示“索引中”；
+- 启动（或无需启动）后总会调用一次 `get_status` 同步真实状态与暂停标志；
+- 启动时读一次 `get_history` 恢复上次时间线，失败只降级不阻塞。
+
+## 3.2 通知
+
+`useNotifications` 只在窗口不在前台且未暂停时发通知，按“新增/修改、批量、离线恢复”
+分三类开关，同类通知 4 s 内只发一条；权限未授予时设置面板给出明确指引。
+
 ## 4. 启动与关闭流程
 
 1. 挂载 → 注册 `scan://event` 监听。
@@ -204,7 +230,7 @@ useEffect(() => {
 
 - 便签形态：窗口小、常驻、可选置顶；布局固定为“标题栏 / 状态条 / 变更流 / 底部状态”，只有变更流滚动；标题栏可拖拽（`data-tauri-drag-region`）。
 - 深/浅色跟随系统；最小宽度 340px 下不出现横向滚动，设置网格自动降为单列。
-- 动画克制：模式切换（200ms 窗口尺寸补间）、新变更入场（420ms）、设置抽屉、状态点 pulse；不引入排行榜类整块动画。
+- 动画克制：模式切换（rAF 驱动 200ms 窗口尺寸补间）、新变更入场（420ms）、设置抽屉、状态点 pulse；不引入排行榜类整块动画。
 - 可访问性：状态变化用 `aria-live="polite"`；图标按钮必须有 `aria-label` 与 `title`；键盘可操作；`aria-pressed` 表达置顶状态。
 - 空状态：未配置根时引导添加共享；无事件时显示“暂无变更”，不要堆叠无意义占位。
 - 文字对比：正文使用 `--text`，辅助信息最低 `--text-3`（约 42%），不要用低于该值的灰色承载关键信息。
@@ -222,6 +248,14 @@ useEffect(() => {
 - 路径一律作为文本渲染；禁止 `dangerouslySetInnerHTML`。
 - 不直接引入 `@tauri-apps/plugin-shell` 执行命令；文件打开/定位走最小权限的自定义命令。
 - 不把后端返回的错误原样拼进 HTML；统一格式化后再展示。
+
+## 8.1 前端新增测试
+
+- reducer：`removed.isDir` 映射、历史恢复顺序与损坏记录跳过、暂停与清空时间线；
+- `TimelineToolbar`：类型 / 根筛选、CSV 转义与 BOM；
+- `ContextMenu`：扩展名建议的推导与拒绝（无扩展名、含空格）；
+- `useScanEvents`：启动失败进入 `failure` 且 `start_scan` 失败回退状态、
+  `config` 失败后重试成功、历史恢复、暂停标志同步。
 
 ## 9. 测试
 

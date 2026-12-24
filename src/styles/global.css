@@ -33,6 +33,7 @@
      失焦态：系统会把背板退化成纯色，这里给出等价的实心面，避免出现“死灰” */
   --bg-window: rgba(246, 246, 248, 0.22);
   --bg-window-inactive: rgba(246, 246, 248, 0.92);
+  --bg-window-solid: rgb(246, 246, 248);
   /* 子层只做轻微提亮（0.04–0.14）；再厚就会把亚克力彻底盖死 */
   --bg-bar: rgba(255, 255, 255, 0.06);
   --bg-layer: rgba(255, 255, 255, 0.1);
@@ -77,6 +78,7 @@
 
     --bg-window: rgba(28, 28, 30, 0.3);
     --bg-window-inactive: rgba(28, 28, 30, 0.94);
+    --bg-window-solid: rgb(28, 28, 30);
     --bg-bar: rgba(255, 255, 255, 0.04);
     --bg-layer: rgba(255, 255, 255, 0.07);
     --bg-layer-strong: rgba(255, 255, 255, 0.1);
@@ -182,6 +184,15 @@ button {
 
 .app[data-active='false'] .timeline__day {
   background: var(--bg-window-inactive);
+}
+
+/* 无缝缩放（自定义 / 预设背景）：过渡期间系统亚克力背板被临时清除，窗口里
+   WebView 尚未画到的区域会透明露出桌面。这里给 .app 一个不透明主题底色和与
+   DWM 一致的圆角，避免背景透明处透出桌面或出现直角边。 */
+.app[data-resizing='true'][data-seamless-resize='true'] {
+  border-radius: 8px;
+  background: var(--bg-window-solid);
+  transition: none;
 }
 
 /* 尺寸过渡期间：禁止内容区命中与过渡，避免“先排错版再跳”的交互噪声 */
@@ -2016,4 +2027,324 @@ button {
   .app {
     transition: none;
   }
+}
+
+/* ---------------- 新增：诊断面板 / 暂停 / 设置扩展 / 时间线筛选 ---------------- */
+
+.settings__textarea {
+  min-height: 88px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings__inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.settings__file {
+  display: none;
+}
+
+.settings__check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.settings__check input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent, #4c8dff);
+  cursor: pointer;
+}
+
+.settings__checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 2px;
+}
+
+.settings__probes {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.settings__probes .is-ok {
+  color: var(--ok, #3fb950);
+}
+
+.settings__probes .is-bad {
+  color: var(--danger, #f85149);
+}
+
+/* 状态栏暂停按钮激活态：与置顶按钮保持一致的强调方式 */
+.icon-btn.is-active {
+  color: var(--text-strong, #e6e8eb);
+  background: var(--surface-strong, rgba(255, 255, 255, 0.12));
+}
+
+/* 诊断面板 */
+.diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 2px 12px;
+  overflow-y: auto;
+  height: 100%;
+}
+
+.diagnostics__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.diagnostics__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.diagnostics__hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted, #8b949e);
+}
+
+.diagnostics__actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.diagnostics__empty {
+  margin: 0;
+  padding: 16px 0;
+  font-size: 12.5px;
+  color: var(--text-muted, #8b949e);
+}
+
+.diagnostics__probes,
+.diagnostics__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.diagnostics__probe {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.04));
+}
+
+.diagnostics__probe.is-ok {
+  color: var(--ok, #3fb950);
+}
+
+.diagnostics__probe.is-bad {
+  color: var(--danger, #f85149);
+}
+
+.diagnostics__probe-path {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagnostics__probe-detail {
+  margin-left: auto;
+  color: var(--text-muted, #8b949e);
+  flex-shrink: 0;
+}
+
+.diagnostics__root {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
+}
+
+.diagnostics__root-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diagnostics__root-path {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagnostics__root-state {
+  font-size: 11.5px;
+  color: var(--text-muted, #8b949e);
+  flex-shrink: 0;
+}
+
+.diagnostics__root-head .btn {
+  margin-left: auto;
+}
+
+.diagnostics__root-detail {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted, #8b949e);
+}
+
+.diagnostics__grid {
+  margin: 8px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px 12px;
+}
+
+.diagnostics__grid div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.diagnostics__grid dt {
+  font-size: 10.5px;
+  color: var(--text-muted, #8b949e);
+}
+
+.diagnostics__grid dd {
+  margin: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diagnostics__grid dd.is-warn {
+  color: var(--warn, #d29922);
+}
+
+/* 时间线筛选工具条 */
+.timeline-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 6px;
+  flex-wrap: wrap;
+}
+
+.timeline-tools__kinds {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--text-muted, #8b949e);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.chip:hover {
+  color: var(--text-strong, #e6e8eb);
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.2));
+}
+
+.chip--active {
+  color: var(--text-strong, #e6e8eb);
+  background: var(--surface-strong, rgba(255, 255, 255, 0.12));
+  border-color: var(--accent, #4c8dff);
+}
+
+.timeline-tools__root {
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  border-radius: 6px;
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.04));
+  color: inherit;
+  font-size: 11.5px;
+  padding: 2px 6px;
+  max-width: 220px;
+}
+
+.timeline-tools__count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 批量卡片：样本按目录分布 */
+.batch-card__groups {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
+  font-size: 11.5px;
+}
+
+.batch-card__groups-label {
+  color: var(--text-muted, #8b949e);
+  font-size: 10.5px;
+}
+
+.batch-card__groups ul {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+}
+
+.batch-card__groups li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.batch-card__group-count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #8b949e);
+}
+
+.batch-card__group-path {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 检索结果筛选条 */
+.search-results__filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 6px;
+  flex-wrap: wrap;
 }
