@@ -16,8 +16,24 @@ use tauri::{
 /// 用途只有一个：在窗口 `show()` 之前就知道该按哪个尺寸创建，避免冷启动先亮
 /// 大窗再缩成便签的闪跳。前端仍以 localStorage 为准，两边在每次切换时同步写入。
 const MODE_FILE: &str = "window-mode.json";
-/// 窗口位置持久化文件名（逻辑像素，相对显示器工作区左上角）。
+/// 窗口位置持久化文件名（外层窗口坐标，物理像素）。
 const POSITION_FILE: &str = "window-position.json";
+
+/// 托盘“暂停提醒 / 恢复提醒”菜单项句柄，供 UI 与托盘共用同一份文案。
+static PAUSE_MENU_ITEM: Mutex<Option<MenuItem<tauri::Wry>>> = Mutex::new(None);
+
+/// 同步托盘暂停菜单项文案（暂停中显示“恢复提醒”）。
+pub(crate) fn set_pause_menu_label(paused: bool) {
+    if let Ok(guard) = PAUSE_MENU_ITEM.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(if paused {
+                "恢复提醒"
+            } else {
+                "暂停提醒"
+            });
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WindowMode {
@@ -114,14 +130,32 @@ fn position_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join(POSITION_FILE))
 }
 
+#[cfg(windows)]
+fn point_on_monitor(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    // SAFETY: MonitorFromPoint 只查询显示器布局，不涉及任何所有权。
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+    !monitor.is_invalid()
+}
+
+#[cfg(not(windows))]
+fn point_on_monitor(_x: i32, _y: i32) -> bool {
+    true
+}
+
 fn load_position(app: &AppHandle) -> Option<SavedPosition> {
     let path = position_path(app)?;
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let x = value.get("x")?.as_i64()? as i32;
     let y = value.get("y")?.as_i64()? as i32;
-    // 明显异常的位置（例如显示器拔掉后留下的坐标）直接丢弃，回落到居中。
+    // 明显异常的位置直接丢弃，回落到居中。
     if x.abs() > 32_000 || y.abs() > 32_000 {
+        return None;
+    }
+    // 显示器拔掉 / 布局变化后留下的坐标必须丢弃，否则窗口会开在屏幕外不可见。
+    if !point_on_monitor(x.saturating_add(40), y.saturating_add(40)) {
         return None;
     }
     Some(SavedPosition { x, y })
@@ -154,6 +188,7 @@ fn show_main_window(app: &AppHandle) {
 
 fn hide_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        save_position(app, &window);
         let _ = window.hide();
     }
 }
@@ -529,8 +564,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &hide, &rescan, &pause, &quit])?;
 
-    // 菜单项需要在回调里更新文案，因此 clone 一份句柄进闭包。
-    let pause_handle = pause.clone();
+    // 保存菜单项句柄：UI 的暂停按钮与托盘菜单共用同一份状态文案。
+    if let Ok(mut guard) = PAUSE_MENU_ITEM.lock() {
+        *guard = Some(pause.clone());
+    }
     let builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("文件动态 · 共享目录变化")
         .menu(&menu)
@@ -550,10 +587,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "pause" => {
                 let state = app.state::<AppState>();
                 let next = !state.is_paused();
+                // `set_paused` 内部会同步托盘菜单项文案。
                 let _ = commands::set_paused(state, next);
-                // 菜单文案跟着状态走；直接用共享的 `pause` 菜单项句柄。
-                let label = if next { "恢复提醒" } else { "暂停提醒" };
-                let _ = pause_handle.set_text(label);
             }
             "quit" => {
                 // 退出前记住窗口位置，下次启动直接落位。
@@ -610,6 +645,7 @@ fn main() {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     if let Some(main) = window.app_handle().get_webview_window("main") {
+                        save_position(window.app_handle(), &main);
                         finish_pending_transition(&main);
                         let _ = main.hide();
                     } else {

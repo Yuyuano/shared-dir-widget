@@ -125,16 +125,38 @@ function parseBackoff(raw: string): { values: number[]; error: string | null } {
 }
 
 /**
+ * 按换行 / 逗号拆分排除规则输入，但不在字符类 `[...]` 内拆分
+ * （例如 `[a,b].tmp` 是一条规则，不能被逗号切开）。
+ */
+function splitExcludeInput(raw: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let classDepth = 0;
+  for (const ch of raw) {
+    if (ch === '[') {
+      classDepth += 1;
+    } else if (ch === ']' && classDepth > 0) {
+      classDepth -= 1;
+    }
+    if (classDepth === 0 && (ch === '\n' || ch === '\r' || ch === ',' || ch === '，')) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts.map((part) => part.trim()).filter((part) => part !== '');
+}
+
+/**
  * 解析排除规则：按换行 / 逗号拆分，去空、去重（大小写不敏感）。
  *
  * 只做“明显非法”的静态检查（长度、条数、未闭合的字符类）；真正的 glob 编译在
  * Rust 侧，后端校验才是最终裁决者。
  */
 function parseExcludePatterns(raw: string): { values: string[]; error: string | null } {
-  const parts = raw
-    .split(new RegExp('[\\n,，]+'))
-    .map((part) => part.trim())
-    .filter((part) => part !== '');
+  const parts = splitExcludeInput(raw);
   const seen = new Set<string>();
   const values: string[] = [];
   for (const part of parts) {

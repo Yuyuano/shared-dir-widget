@@ -181,15 +181,12 @@ impl ScanConfig {
         Ok(config)
     }
 
-    /// 配置用于运行中的引擎热更新：保留现有 roots（根集合变更必须重启引擎），
-    /// 只接受阈值类字段的变化。
-    pub fn for_start_or_keep_roots(self, current: &ScanConfig) -> Result<Self, ConfigError> {
-        let mut config = self.normalized()?;
-        if config.roots.is_empty() {
-            // 空 roots 是合法配置（尚未配置），但运行中的引擎必须保留原根。
-            config.roots = current.roots.clone();
-        }
-        Ok(config)
+    /// 配置用于运行中的引擎热更新：根集合对运行中的引擎不可变，始终保留
+    /// `current.roots`（无论传入的是空 roots 还是新 roots），只接受阈值类字段的变化。
+    /// 根目录变更必须由 `stop_scan` → `start_scan` 完成。
+    pub fn for_start_or_keep_roots(mut self, current: &ScanConfig) -> Result<Self, ConfigError> {
+        self.roots = current.roots.clone();
+        self.normalized()
     }
 
     pub fn backoff_sequence(&self) -> Vec<u64> {
@@ -369,5 +366,30 @@ mod tests {
         let normalized = config.normalized().unwrap();
         assert_eq!(normalized.exclude_patterns, vec!["*.tmp".to_string()]);
         assert_eq!(normalized.exclude_rules().len(), 1);
+    }
+
+    #[test]
+    fn hot_update_always_keeps_current_roots() {
+        let current = ScanConfig {
+            roots: vec![PathBuf::from("\\\\server\\old")],
+            ..ScanConfig::default()
+        };
+        let incoming = ScanConfig {
+            roots: vec![PathBuf::from("\\\\server\\new")],
+            stability_checks: 4,
+            ..ScanConfig::default()
+        };
+        let merged = incoming.for_start_or_keep_roots(&current).unwrap();
+        assert_eq!(merged.roots, vec![PathBuf::from("\\\\server\\old")]);
+        assert_eq!(merged.stability_checks, 4);
+
+        let empty_roots = ScanConfig {
+            stability_checks: 3,
+            ..ScanConfig::default()
+        }
+        .for_start_or_keep_roots(&current)
+        .unwrap();
+        assert_eq!(empty_roots.roots, vec![PathBuf::from("\\\\server\\old")]);
+        assert_eq!(empty_roots.stability_checks, 3);
     }
 }

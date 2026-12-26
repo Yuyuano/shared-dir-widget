@@ -15,7 +15,9 @@
 //!
 //! 该模块不接触文件系统，只做纯字符串匹配，便于单测与在 Reconciler 内热路径调用。
 
+use crate::pathutil::strip_prefix_ci;
 use std::fmt;
+use std::path::Path;
 
 /// 单条编译后的 glob。
 #[derive(Clone, Debug)]
@@ -165,6 +167,32 @@ impl ExcludeRules {
             .iter()
             .any(|pattern| pattern.matches(normalized))
     }
+
+    /// 条目（文件或目录）是否应被忽略。`parent` 是所在目录，`name` 是条目名。
+    ///
+    /// 同时匹配“条目名”和“相对根的路径”；目录还会用带尾部分隔符的相对路径
+    /// 探测一次，这样 `node_modules\**` 这类模式能直接命中目录本身，调用方可以
+    /// 停止下探其子树，而不是把整棵被排除的子树枚举进索引。
+    pub fn matches_entry(&self, root: &Path, parent: &Path, name: &str, is_dir: bool) -> bool {
+        if self.patterns.is_empty() || name.is_empty() {
+            return false;
+        }
+        if self.is_excluded(name) {
+            return true;
+        }
+        let Some(rest) = strip_prefix_ci(parent, root) else {
+            return false;
+        };
+        let relative = if rest.as_os_str().is_empty() {
+            name.to_string()
+        } else {
+            rest.join(name).to_string_lossy().into_owned()
+        };
+        if self.is_excluded(&relative) {
+            return true;
+        }
+        is_dir && self.is_excluded(&format!("{relative}\\"))
+    }
 }
 
 fn compile(source: &str) -> Result<Vec<Token>, String> {
@@ -238,53 +266,42 @@ fn parse_class(chars: &[char], start: usize) -> Result<(Token, usize), String> {
     Err("字符类缺少 `]`".to_string())
 }
 
-/// 动态规划匹配：`dp[i][j]` 表示 `tokens[i..]` 能否匹配 `text[j..]`。
+/// 动态规划匹配：`tokens` 能否匹配整段 `input`。
 ///
-/// 用 DP 而不是回溯递归：模式最长 200、相对路径通常几百字符，表规模可控，
-/// 且不会因为 `**` 组合出现指数级回溯或递归爆栈。
+/// 用滚动两行的 DP 而不是回溯递归：时间仍是 O(模式长度 × 文本长度)，但空间从
+/// 整张表降到 O(文本长度)，避免热路径上为每条规则每次匹配分配大块内存；也不会
+/// 因为 `**` 组合出现指数级回溯或递归爆栈。
 fn match_tokens(tokens: &[Token], input: &str) -> bool {
     let text: Vec<char> = input.chars().collect();
-    let pattern_len = tokens.len();
     let text_len = text.len();
-    let row = text_len + 1;
-    // 追加一列 "end" 状态，`state(i, j)` 直接索引。
-    let mut dp = vec![false; (pattern_len + 1) * row];
-
-    let set = |dp: &mut Vec<bool>, i: usize, j: usize, value: bool| {
-        dp[i * row + j] = value;
-    };
-    let get = |dp: &Vec<bool>, i: usize, j: usize| dp[i * row + j];
-
+    // `next[j]`：tokens[i+1..] 能否匹配 text[j..]；`cur[j]`：tokens[i..]。
+    let mut next = vec![false; text_len + 1];
+    let mut cur = vec![false; text_len + 1];
     // 空模式只匹配空文本。
-    set(&mut dp, pattern_len, text_len, true);
+    next[text_len] = true;
 
-    for i in (0..pattern_len).rev() {
-        for j in (0..=text_len).rev() {
-            let value = match &tokens[i] {
-                Token::AnyPath => get(&dp, i + 1, j) || (j < text_len && get(&dp, i, j + 1)),
-                Token::AnyRun => {
-                    get(&dp, i + 1, j) || (j < text_len && text[j] != '\\' && get(&dp, i, j + 1))
-                }
-                Token::AnyChar => j < text_len && text[j] != '\\' && get(&dp, i + 1, j + 1),
-                Token::Literal(expected) => {
-                    j < text_len && text[j] == *expected && get(&dp, i + 1, j + 1)
-                }
+    for token in tokens.iter().rev() {
+        // 末尾位置：token 可匹配空串且剩余模式也能匹配空串时成立。
+        cur[text_len] = matches!(token, Token::AnyPath | Token::AnyRun) && next[text_len];
+        for j in (0..text_len).rev() {
+            cur[j] = match token {
+                Token::AnyPath => next[j] || cur[j + 1],
+                Token::AnyRun => next[j] || (text[j] != '\\' && cur[j + 1]),
+                Token::AnyChar => text[j] != '\\' && next[j + 1],
+                Token::Literal(expected) => text[j] == *expected && next[j + 1],
                 Token::Class { ranges, negated } => {
-                    let hit = j < text_len && {
-                        let current = text[j];
-                        let inside = ranges
-                            .iter()
-                            .any(|(low, high)| current >= *low && current <= *high);
-                        current != '\\' && inside != *negated
-                    };
-                    hit && get(&dp, i + 1, j + 1)
+                    let current = text[j];
+                    let inside = ranges
+                        .iter()
+                        .any(|(low, high)| current >= *low && current <= *high);
+                    current != '\\' && inside != *negated && next[j + 1]
                 }
             };
-            set(&mut dp, i, j, value);
         }
+        std::mem::swap(&mut next, &mut cur);
     }
 
-    get(&dp, 0, 0)
+    next[0]
 }
 
 #[cfg(test)]
@@ -353,6 +370,20 @@ mod tests {
         let rules = ExcludeRules::empty();
         assert!(!rules.is_excluded("a.tmp"));
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn matches_entry_handles_relative_paths_and_directories() {
+        let rules = rules(&["*.tmp", "node_modules\\**", "docs\\*.log"]);
+        let root = std::path::Path::new("\\\\server\\share");
+        assert!(rules.matches_entry(root, root, "a.tmp", false));
+        assert!(rules.matches_entry(root, &root.join("sub"), "b.TMP", false));
+        // 目录本身命中带 `**` 的路径模式，调用方可以停止下探。
+        assert!(rules.matches_entry(root, root, "node_modules", true));
+        assert!(rules.matches_entry(root, &root.join("x"), "node_modules", true));
+        assert!(rules.matches_entry(root, &root.join("docs"), "a.log", false));
+        assert!(!rules.matches_entry(root, root, "node_modules2", true));
+        assert!(!rules.matches_entry(root, &root.join("docs"), "a.txt", false));
     }
 
     #[test]

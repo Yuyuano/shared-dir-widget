@@ -47,8 +47,10 @@
 
 ## 2.3 排除规则（exclude）
 
-命中排除规则的条目既不进 `IndexStore`，也不产生任何事件——过滤发生在 Reconciler 写入
-索引之前与 `push_changes` 出口两处，因此增量、全量、重命名三条路径都会被覆盖。
+命中排除规则的条目既不进 `IndexStore`，也不产生任何事件——过滤发生在 `builder::stream`
+枚举阶段（被排除目录不再下探、不计入条目上限）、Reconciler 写索引之前（启动建树 /
+全量 / 重命名 / Pending 确认）与 `push_changes` 出口，因此增量、全量、重命名三条路径
+都会被覆盖。
 
 规则语义（`src-tauri/src/exclude.rs`）：
 

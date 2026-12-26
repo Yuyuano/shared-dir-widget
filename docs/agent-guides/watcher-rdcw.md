@@ -69,7 +69,7 @@ struct NotifyRecord {
 
 否则 `Path::join` 遇到绝对路径会替换整个根，`..` 也能让脏目录跑到根外，
 进而让 `read_dir` 与索引写入发生在已配置范围之外。引擎侧还有第二道防线：
-`push_dirty` / `process_dirty_dir` / `process_rename` 入口都做 `is_within` 校验。
+`handle_watcher_msg`（`Dirty` / `Renamed`）、`process_dirty_dir` 与 `process_rename` 入口都做 `is_within` 校验。
 
 ## 5. 消息与背压
 
@@ -97,13 +97,15 @@ pub enum WatcherMsg {
 | `ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` | 该共享不支持通知 | 本会话标记不可信，仅靠定时全量校验，UI 显示“通知不可用，仅轮询” |
 | `ERROR_INVALID_HANDLE` / `ERROR_ACCESS_DENIED` / `ERROR_BAD_NETPATH` / `ERROR_NETNAME_DELETED` | 句柄失效或共享掉线 | 关闭句柄，上报 `Failed`，交由离线状态机退避重建 |
 | 连续多次溢出 | 通知通道不可靠 | 合并为一次根级全量校验，不重复排队；诊断页计数 |
-| 引擎消息通道已满 | 引擎正在长任务（全量 / 恢复） | watcher **不阻塞**：丢弃该提示并补发一条 `Untrusted`，由引擎做全量兜底 |
+| 引擎消息通道已满 | 引擎正在长任务（全量 / 恢复） | watcher **不阻塞**：置位共享 `OverflowSignal` 并尝试补发 `Untrusted`；引擎在 tick 与扫描结束时 `take()` 该信号，标记 `untrusted` 并强制全量校验 |
 
 **溢出不需要重建句柄**，除非同时出现句柄错误；重建只发生在句柄失效、配置变更或恢复在线时。重建前必须先停掉旧线程并 join，避免两个 watcher 同时上报。
 
-通道背压：`WatcherMsg` 通道是有界的。普通提示用 `try_send`，满时丢提示 + 补发
-`Untrusted`；**终态消息**（`Failed` / `Stopped`）用 `blocking_send`——它们必须送达，
-否则引擎会把“watcher 已死”误判为“仍在监听”。
+通道背压：`WatcherMsg` 通道是有界的。普通提示用 `try_send`，满时丢提示 + 置位
+`OverflowSignal`（随 `WatcherHandle` 暴露给引擎）+ 尝试补发 `Untrusted`；引擎在全量
+扫描的 `select!` 里也持续消费 `watcher_rx`，并在每轮 tick 与扫描结束时检查溢出信号。
+**终态消息**（`Failed` / `Stopped`）用 `blocking_send`——它们必须送达，否则引擎会把
+“watcher 已死”误判成“仍在监听”。
 
 注意 `Sender::send` 是 async 的，在普通线程里直接 `let _ = tx.send(...)` 会静默丢弃；
 这是本模块曾经出现过的真实缺陷，改动发送路径时务必用 `try_send` 或 `blocking_send`。

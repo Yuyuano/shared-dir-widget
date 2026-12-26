@@ -204,6 +204,8 @@ pub struct ScanStatus {
     pub detail: Option<String>,
     /// 是否处于用户暂停状态（暂停时不做增量补扫与定时全量校验）。
     pub paused: bool,
+    /// 变更历史写入 / 清理失败时的最近错误（诊断面板展示；正常为 null）。
+    pub history_error: Option<String>,
 }
 
 impl ScanStatus {

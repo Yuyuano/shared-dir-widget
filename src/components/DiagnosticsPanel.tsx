@@ -117,6 +117,18 @@ export function DiagnosticsPanel({ onError }: DiagnosticsPanelProps) {
     );
   }
 
+  if (status === null) {
+    return (
+      <section className="diagnostics" aria-label="诊断">
+        <p className="field__error" role="alert">
+          {error ?? '尚未读取到状态，请点击刷新重试。'}
+        </p>
+      </section>
+    );
+  }
+
+  const pendingDropped = roots.reduce((total, root) => Math.max(total, root.pendingDropped), 0);
+
   return (
     <section className="diagnostics" aria-label="诊断">
       <div className="diagnostics__head">
@@ -144,6 +156,18 @@ export function DiagnosticsPanel({ onError }: DiagnosticsPanelProps) {
       {error !== null ? (
         <p className="field__error" role="alert">
           {error}
+        </p>
+      ) : null}
+
+      {status.historyError !== null && status.historyError !== undefined ? (
+        <p className="field__error" role="alert">
+          变更历史：{status.historyError}
+        </p>
+      ) : null}
+
+      {pendingDropped > 0 ? (
+        <p className="diagnostics__root-detail is-warn">
+          Pending 淘汰（全引擎累计）：{pendingDropped}
         </p>
       ) : null}
 
@@ -231,12 +255,6 @@ export function DiagnosticsPanel({ onError }: DiagnosticsPanelProps) {
                 <div>
                   <dt>降级次数</dt>
                   <dd>{root.degradedCount}</dd>
-                </div>
-                <div>
-                  <dt>Pending 淘汰</dt>
-                  <dd className={root.pendingDropped > 0 ? 'is-warn' : undefined}>
-                    {root.pendingDropped}
-                  </dd>
                 </div>
               </dl>
             </li>

@@ -120,18 +120,6 @@ fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
         .eq(&b.as_os_str().to_string_lossy().to_lowercase())
 }
 
-/// 通知里相对路径中的单个名称是否可安全地 `join` 到根下。
-///
-/// `FILE_NOTIFY_INFORMATION` 由服务端提供，理论上可能返回绝对路径、`..` 或
-/// 盘符前缀；这类名称绝不能参与索引写入或目录枚举，否则会越出已配置的根。
-pub fn is_safe_child_name(name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    // 名称必须是单段：出现分隔符说明这是相对路径，交给调用方逐段校验。
-    !name.contains(['\\', '/'])
-}
-
 /// 校验通知里的相对路径（可能含 `\` 分隔的多段）是否仍位于根内。
 ///
 /// 规则：非空、不是绝对路径（无前导分隔符、无盘符）、每段都不是 `.` / `..`、

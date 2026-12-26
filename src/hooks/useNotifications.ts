@@ -14,7 +14,7 @@ import {
   requestPermission,
   sendNotification,
 } from '@tauri-apps/plugin-notification';
-import type { ScanEvent } from '../lib/events';
+import type { ScanEvent, ScanState } from '../lib/events';
 
 const SETTINGS_KEY = 'shareddir.widget.notifications';
 
@@ -113,10 +113,13 @@ export function useNotifications(options: {
   const pausedRef = useRef(options.paused);
   pausedRef.current = options.paused;
   const lastSentRef = useRef<Record<string, number>>({});
+  /** 上一次看到的聚合状态：只有 offline → online 才算是“已恢复”。 */
+  const lastStatusRef = useRef<ScanState | null>(null);
 
-  /** 首次启用时申请权限。 */
+  /** 启用通知时申请权限（关闭时不打扰系统权限弹窗）。 */
+  const enabled = settings.enabled;
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || !enabled) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -138,7 +141,7 @@ export function useNotifications(options: {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [enabled]);
 
   const commit = useCallback((next: NotificationSettings) => {
     setSettings(next);
@@ -180,9 +183,15 @@ export function useNotifications(options: {
   const handleEvent = useCallback(
     (event: ScanEvent) => {
       const current = settingsRef.current;
-      // 前台可见或已暂停时不打扰。
+      // 状态机必须先更新，不能被“前台/暂停/未授权”的提前 return 跳过，
+      // 否则离线期间在后台恢复时拿不到 offline → online 的边沿。
+      const previousStatus = lastStatusRef.current;
+      if (event.type === 'status') {
+        lastStatusRef.current = event.state;
+      }
+      // 前台可见、已暂停、未启用或权限未授予时不打扰。
       if (!current.enabled || activeRef.current || pausedRef.current) return;
-      if (granted === false) return;
+      if (granted !== true) return;
 
       switch (event.type) {
         case 'added':
@@ -209,9 +218,12 @@ export function useNotifications(options: {
         case 'status': {
           if (!current.status) return;
           if (event.state === 'offline') {
-            notify('status', '共享目录掉线', event.detail ?? '监控已暂停，恢复后会自动补报');
-          } else if (event.state === 'online') {
-            notify('status', '共享目录已恢复', event.detail ?? '已重新连接并完成补报');
+            // 掉线与恢复用独立节流通道：短时间内的 offline → online 不应互相吞掉。
+            notify('offline', '共享目录掉线', event.detail ?? '监控已暂停，恢复后会自动补报');
+          } else if (event.state === 'online' && previousStatus === 'offline') {
+            // 只有真实的 offline → online 才通知“已恢复”；全量校验的
+            // indexing → online、暂停恢复、启动建树都不应误报。
+            notify('recovery', '共享目录已恢复', event.detail ?? '已重新连接并完成补报');
           }
           return;
         }

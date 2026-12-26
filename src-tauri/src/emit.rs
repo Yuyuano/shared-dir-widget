@@ -166,6 +166,12 @@ impl RootBucket {
     fn push_moved(&mut self, from: PathBuf, to: PathBuf, is_dir: bool) {
         let from_key = fold_path(&from);
         let to_key = fold_path(&to);
+        // 重复移动只更新快照；新键在触顶时与 present/removed 一样降级为计数。
+        if !self.moves.contains_key(&(from_key.clone(), to_key.clone())) && self.at_capacity() {
+            self.overflowed = true;
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            return;
+        }
         // “Added + Moved => 丢弃 Added，保留 Moved”：移动优先于两端的任何快照。
         // 因此旧路径上一条重复的 Removed 永远不会变成误报的删除事件。
         self.entries.remove(&from_key);
@@ -1110,6 +1116,43 @@ mod tests {
         assert!(matches!(&events[0], ScanEvent::Added { root, .. } if root == "\\\\server\\other"));
         let (count, _, huge) = batch(&events[1]);
         assert_eq!(*count, 30);
+        assert_eq!(*huge, Some(true));
+    }
+
+    #[test]
+    fn window_cap_bounds_moves_and_reports_huge_batch() {
+        let mut batcher = EventBatcher::new(&cfg(20, 100_000));
+        let total = WINDOW_ENTRY_CAP + 5;
+        for index in 0..total {
+            batcher.push(
+                &root(),
+                &parent(),
+                ChangeKind::Moved {
+                    from: parent().join(format!("old-{index:06}.txt")),
+                    to: parent().join(format!("new-{index:06}.txt")),
+                    is_dir: false,
+                },
+            );
+        }
+        let events = batcher.flush();
+        assert_eq!(events.len(), 1);
+        let (count, sample, huge) = batch(&events[0]);
+        assert_eq!(*count, total);
+        assert_eq!(sample.len(), BATCH_SAMPLE_LIMIT);
+        assert_eq!(*huge, Some(true));
+        // 触发触顶后进入 huge 模式；再推一条会按累计突发数继续上报，而不是无界累积。
+        batcher.push(
+            &root(),
+            &parent(),
+            ChangeKind::Moved {
+                from: parent().join("late-old.txt"),
+                to: parent().join("late-new.txt"),
+                is_dir: false,
+            },
+        );
+        let events = batcher.flush();
+        let (count, _, huge) = batch(&events[0]);
+        assert_eq!(*count, total + 1);
         assert_eq!(*huge, Some(true));
     }
 

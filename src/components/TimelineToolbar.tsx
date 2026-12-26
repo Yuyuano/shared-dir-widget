@@ -62,7 +62,8 @@ function download(filename: string, text: string, mime: string): void {
   link.href = url;
   link.download = filename;
   link.click();
-  URL.revokeObjectURL(url);
+  // 延迟回收：立即 revoke 可能打断 WebView 尚未开始的下载。
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
 export interface TimelineToolbarProps {

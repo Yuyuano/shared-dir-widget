@@ -49,20 +49,32 @@ pub enum WatcherMsg {
 pub struct WatcherHandle {
     root: PathBuf,
     stop: Arc<StopToken>,
+    overflow: Arc<OverflowSignal>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WatcherHandle {
-    pub(crate) fn new(root: PathBuf, stop: Arc<StopToken>, join: JoinHandle<()>) -> Self {
+    pub(crate) fn new(
+        root: PathBuf,
+        stop: Arc<StopToken>,
+        overflow: Arc<OverflowSignal>,
+        join: JoinHandle<()>,
+    ) -> Self {
         Self {
             root,
             stop,
+            overflow,
             join: Some(join),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// 通道满时由 watcher 线程置位的溢出信号（`take()` 读取并清除）。
+    pub fn overflow_signal(&self) -> Arc<OverflowSignal> {
+        Arc::clone(&self.overflow)
     }
 
     /// Signal the watcher thread and wait for it to finish.
@@ -95,13 +107,14 @@ pub fn start(root: &Path, tx: Sender<WatcherMsg>) -> Result<WatcherHandle, Watch
     let normalized = crate::pathutil::normalize_root(root.to_string_lossy().as_ref())
         .map_err(|error| WatcherError::Message(error.to_string()))?;
     let stop = Arc::new(StopToken::new()?);
+    let overflow = OverflowSignal::new();
     let join = rdcw::spawn(
         normalized.clone(),
         tx,
         Arc::clone(&stop),
-        OverflowSignal::new(),
+        Arc::clone(&overflow),
     )?;
-    Ok(WatcherHandle::new(normalized, stop, join))
+    Ok(WatcherHandle::new(normalized, stop, overflow, join))
 }
 
 /// `ReadDirectoryChangesW` does not exist on non-Windows targets; keep the

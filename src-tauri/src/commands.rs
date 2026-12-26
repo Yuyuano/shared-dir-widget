@@ -1,8 +1,8 @@
 //! Tauri 命令层：所有引擎访问都经过 `AppState`，所有 SMB 访问都不在 UI 线程。
 //!
 //! 约束（`docs/agent-guides/tauri-shell.md`）：
-//! // - 同步命令在主线程执行，因此任何可能访问共享的调用都必须放进
-//!    `spawn_blocking`；
+//! - 同步命令在主线程执行，因此任何可能访问共享的调用都必须放进
+//!   `spawn_blocking`；
 //! - 路径白名单校验（规范化、拒绝 `..`、canonicalize 后仍在根内）与真正的打开
 //!   动作放在同一个阻塞任务里，缩小 TOCTOU 窗口；
 //! - 错误一律是可读中文，前端不得把原始对象拼进 DOM。
@@ -268,13 +268,17 @@ pub fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<(), String
     if let Ok(mut guard) = state.paused.write() {
         *guard = paused;
     }
-    let engine = state
-        .engine
-        .lock()
-        .map_err(|_| "engine lock poisoned".to_string())?;
-    if let Some(engine) = engine.as_ref() {
-        engine.set_paused(paused)?;
+    {
+        let engine = state
+            .engine
+            .lock()
+            .map_err(|_| "engine lock poisoned".to_string())?;
+        if let Some(engine) = engine.as_ref() {
+            engine.set_paused(paused)?;
+        }
     }
+    // 托盘菜单文案与状态保持同步（无论从 UI 还是托盘触发）。
+    crate::set_pause_menu_label(paused);
     Ok(())
 }
 
@@ -337,9 +341,11 @@ pub fn export_config(state: State<'_, AppState>) -> Result<String, String> {
     serde_json::to_string_pretty(&bundle).map_err(|error| format!("序列化配置失败：{error}"))
 }
 
-/// 导入配置：校验后落盘并返回新配置；根目录变化仍需前端重启引擎。
+/// 导入配置：只解析并校验配置包，返回规范化后的配置（**不落盘、不改运行状态**）。
+/// 前端把返回值放进设置草稿，用户点击“保存”时再统一走 `update_config` /
+/// `stop_scan` → `start_scan`，避免导入后取消时磁盘与引擎状态分叉。
 #[tauri::command]
-pub fn import_config(state: State<'_, AppState>, payload: String) -> Result<ScanConfig, String> {
+pub fn import_config(payload: String) -> Result<ScanConfig, String> {
     let bundle: ConfigBundle =
         serde_json::from_str(&payload).map_err(|error| format!("配置内容无法解析：{error}"))?;
     if bundle.format != CONFIG_BUNDLE_FORMAT {
@@ -351,16 +357,10 @@ pub fn import_config(state: State<'_, AppState>, payload: String) -> Result<Scan
             bundle.version, CONFIG_BUNDLE_VERSION
         ));
     }
-    let config = bundle
+    bundle
         .config
         .normalized()
-        .map_err(|error| error.to_string())?;
-    let path = state.config_path()?;
-    save_config(&path, &config).map_err(|error| error.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = config.clone();
-    }
-    Ok(config)
+        .map_err(|error| error.to_string())
 }
 
 /// 根目录可达性预检结果。
@@ -376,6 +376,7 @@ pub struct RootProbe {
 /// 探测一批根目录是否可达。全部在阻塞线程池执行，绝不阻塞 UI 线程。
 #[tauri::command]
 pub async fn probe_roots(roots: Vec<String>) -> Vec<RootProbe> {
+    let fallback_roots = roots.clone();
     tokio::task::spawn_blocking(move || {
         roots
             .into_iter()
@@ -413,7 +414,18 @@ pub async fn probe_roots(roots: Vec<String>) -> Vec<RootProbe> {
             .collect()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|error| {
+        // 阻塞任务异常退出时也要给出可读结果，不能静默返回空列表。
+        fallback_roots
+            .into_iter()
+            .map(|root| RootProbe {
+                root,
+                ok: false,
+                is_dir: false,
+                detail: format!("探测任务失败：{error}"),
+            })
+            .collect()
+    })
 }
 
 fn configured_roots(state: &AppState) -> Result<Vec<PathBuf>, String> {

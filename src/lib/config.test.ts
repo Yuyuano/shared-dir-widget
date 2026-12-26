@@ -121,3 +121,30 @@ describe('config：重启判定', () => {
     expect(sameRootSet([], [])).toBe(true);
   });
 });
+
+describe('config：排除规则解析', () => {
+  it('按换行与逗号拆分、去空、大小写不敏感去重', () => {
+    const result = validateDraft(
+      makeDraft({ excludePatterns: '*.tmp, ~$*.docx\n*.TMP\n\n  node_modules\\**  ' }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.config?.excludePatterns).toEqual([
+      '*.tmp',
+      '~$*.docx',
+      'node_modules\\**',
+    ]);
+  });
+
+  it('字符类里的逗号不被拆成两条规则', () => {
+    const result = validateDraft(makeDraft({ excludePatterns: '[a,b].tmp\n*.log' }));
+    expect(result.ok).toBe(true);
+    expect(result.config?.excludePatterns).toEqual(['[a,b].tmp', '*.log']);
+  });
+
+  it('非法规则（未闭合字符类、过长、过多）被拒绝', () => {
+    expect(validateDraft(makeDraft({ excludePatterns: '[unclosed' })).ok).toBe(false);
+    expect(validateDraft(makeDraft({ excludePatterns: 'x'.repeat(201) })).ok).toBe(false);
+    const tooMany = Array.from({ length: 65 }, (_, index) => `f${index}.tmp`).join('\n');
+    expect(validateDraft(makeDraft({ excludePatterns: tooMany })).ok).toBe(false);
+  });
+});

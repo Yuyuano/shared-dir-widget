@@ -206,6 +206,24 @@ impl IndexStore {
             .collect()
     }
 
+    /// 按根统计条目数（每个 shard 只归属第一个包含它的根），不克隆任何条目。
+    /// 用于周期性的状态发布热路径。
+    pub fn entry_counts_for_roots(&self, roots: &[PathBuf]) -> Vec<usize> {
+        let mut counts = vec![0usize; roots.len()];
+        if roots.is_empty() {
+            return counts;
+        }
+        for entry in self.dirs.iter() {
+            for (index, root) in roots.iter().enumerate() {
+                if strip_prefix_ci(entry.key(), root).is_some() {
+                    counts[index] += entry.children.len();
+                    break;
+                }
+            }
+        }
+        counts
+    }
+
     /// Number of entries under a root (sum of the shards' direct children).
     pub fn total_entries_under(&self, root: &Path) -> usize {
         self.dirs
@@ -384,6 +402,21 @@ mod tests {
         assert!(index.remove_child(Path::new("C:\\root"), "A").is_some());
         assert_eq!(index.total_entries(), 0);
         assert!(!index.upsert_child(Path::new("C:\\missing"), entry("x")));
+    }
+
+    #[test]
+    fn entry_counts_are_grouped_by_root() {
+        let index = IndexStore::new();
+        index.insert_shard(shard("C:\\root\\a", &["x", "y"]));
+        index.insert_shard(shard("C:\\root\\ab", &["z"]));
+        index.insert_shard(shard("C:\\other", &["q"]));
+        let counts = index.entry_counts_for_roots(&[
+            PathBuf::from("C:\\root\\a"),
+            PathBuf::from("C:\\root\\ab"),
+            PathBuf::from("C:\\other"),
+        ]);
+        assert_eq!(counts, vec![2, 1, 1]);
+        assert_eq!(index.total_entries(), 4);
     }
 
     #[test]

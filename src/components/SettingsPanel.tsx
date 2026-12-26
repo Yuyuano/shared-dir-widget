@@ -309,6 +309,39 @@ export function SettingsPanel({
           <button type="button" className="btn btn--tiny" onClick={addRoot}>
             添加根目录
           </button>
+          <div className="settings__inline">
+            <button
+              type="button"
+              className="btn btn--tiny"
+              disabled={probing || draft.roots.every((root) => root.trim() === '')}
+              onClick={() => {
+                setProbing(true);
+                void (async () => {
+                  try {
+                    const result = await probeRoots(
+                      draft.roots.filter((root) => root.trim() !== ''),
+                    );
+                    setProbes(result);
+                  } catch (error) {
+                    onError(readableError(error));
+                  } finally {
+                    setProbing(false);
+                  }
+                })();
+              }}
+            >
+              {probing ? '检测中…' : '检测共享目录可达性'}
+            </button>
+          </div>
+          {probes !== null ? (
+            <ul className="settings__probes" aria-label="可达性检测结果">
+              {probes.map((probe) => (
+                <li key={probe.root} className={probe.ok ? 'is-ok' : 'is-bad'} title={probe.detail}>
+                  {probe.ok ? '✓' : '✕'} {probe.root} — {probe.detail}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {errors.roots !== undefined ? (
             <p className="field__error" role="alert">
               {errors.roots}
@@ -371,8 +404,9 @@ export function SettingsPanel({
         <fieldset className="field">
           <legend className="field__legend">排除规则</legend>
           <p className="field__hint">
-            每行一条 glob（大小写不敏感），命中的条目不进索引、不发提醒。例如
-            ~$*.docx（Office 临时文件）、*.tmp、node_modules\**。
+            每行一条 glob（大小写不敏感；也兼容逗号分隔，字符类 `[a,b]` 内不拆），
+            命中的条目不进索引、不发提醒。例如 ~$*.docx（Office 临时文件）、*.tmp、
+            node_modules\**。
           </p>
           <textarea
             id="field-excludePatterns"
@@ -388,39 +422,6 @@ export function SettingsPanel({
             <p className="field__error" role="alert">
               {errors.excludePatterns}
             </p>
-          ) : null}
-          <div className="settings__inline">
-            <button
-              type="button"
-              className="btn btn--tiny"
-              disabled={probing || draft.roots.every((root) => root.trim() === '')}
-              onClick={() => {
-                setProbing(true);
-                void (async () => {
-                  try {
-                    const result = await probeRoots(
-                      draft.roots.filter((root) => root.trim() !== ''),
-                    );
-                    setProbes(result);
-                  } catch (error) {
-                    onError(readableError(error));
-                  } finally {
-                    setProbing(false);
-                  }
-                })();
-              }}
-            >
-              {probing ? '检测中…' : '检测共享目录可达性'}
-            </button>
-          </div>
-          {probes !== null ? (
-            <ul className="settings__probes" aria-label="可达性检测结果">
-              {probes.map((probe) => (
-                <li key={probe.root} className={probe.ok ? 'is-ok' : 'is-bad'} title={probe.detail}>
-                  {probe.ok ? '✓' : '✕'} {probe.root} — {probe.detail}
-                </li>
-              ))}
-            </ul>
           ) : null}
         </fieldset>
 
@@ -447,9 +448,12 @@ export function SettingsPanel({
                   type="checkbox"
                   checked={notifications.settings[key]}
                   disabled={!notifications.settings.enabled}
-                  onChange={(event) =>
-                    notifications.setKinds({ [key]: event.target.checked } as never)
-                  }
+                  onChange={(event) => {
+                    const patch: Partial<Record<'changes' | 'batch' | 'status', boolean>> = {
+                      [key]: event.target.checked,
+                    };
+                    notifications.setKinds(patch);
+                  }}
                 />
                 <span>{label}</span>
               </label>
@@ -505,7 +509,8 @@ export function SettingsPanel({
                     link.href = url;
                     link.download = 'shareddir-config.json';
                     link.click();
-                    URL.revokeObjectURL(url);
+                    // 延迟回收：立即 revoke 可能打断 WebView 尚未开始的下载。
+                    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
                     setNotice('配置已导出');
                   } catch (error) {
                     onError(readableError(error));
@@ -532,7 +537,9 @@ export function SettingsPanel({
                     const text = await file.text();
                     const imported = await importConfig(text);
                     setDraft(draftFromConfig(imported));
-                    setNotice('配置已导入；若根目录变化，请保存后重启监控');
+                    setErrors({});
+                    setProbes(null);
+                    setNotice('配置已导入到草稿，请点击“保存”应用（根目录变化会自动重启监控）');
                   } catch (error) {
                     onError(readableError(error));
                   }

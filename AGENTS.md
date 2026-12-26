@@ -60,7 +60,7 @@ pnpm tauri dev --features desktop      # 同时启动 Vite 与桌面壳
 pnpm tauri build --features desktop    # 产出 NSIS 安装包
 ```
 
-> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地，并完成可靠性加固（异步 IO、流式全量校验、路径越界防护、有界队列、降级粘滞、排除规则、变更历史、暂停、诊断面板、桌面通知、单实例、开机自启、窗口位置记忆）。已实际通过：`cargo test --features desktop`（136 个库单测 + 4 个 binary 单测 + 11 个可靠性集成测试 + 2 个原有端到端测试）、`cargo clippy --all-targets --features desktop -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（422 个前端用例）/ `build`、`pnpm tauri build --features desktop`（NSIS）以及 release exe 的隐藏启动与单实例验证。安装包位于 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.3_x64-setup.exe`。真实 SMB 共享、完整安装/UI 端到端验收、托盘菜单实机点击与开机自启注册仍需人工完成，不要把这些能力描述成已验收。
+> 当前状态注记：核心模块、Tauri 壳与 React 双模式面板均已落地，并完成可靠性加固（异步 IO、流式全量校验、路径越界防护、有界队列、降级粘滞、排除规则、变更历史、暂停、诊断面板、桌面通知、单实例、开机自启、窗口位置记忆），以及审查后修复（排除规则覆盖建树/全量/重命名/Pending 确认的索引写入、stat 错误保留 Pending、暂停中止进行中扫描、watcher 通道满 `OverflowSignal` 接线与扫描期消费 watcher 消息、状态发布去深拷贝、历史批量落盘、通知仅真实恢复）。本次修复后已实际通过：`cargo test --features desktop`（146 个库单测 + 4 个 binary 单测 + 13 个可靠性集成测试 + 2 个原有端到端测试）、`cargo clippy --all-targets --features desktop -- -D warnings`、`cargo fmt --all -- --check`、文档校验、`pnpm typecheck` / `test`（431 个前端用例）/ `build`。`pnpm tauri build --features desktop`（NSIS，产物 `src-tauri/target/release/bundle/nsis/SharedDirWidget_0.1.4_x64-setup.exe`）与 release exe 的隐藏启动 / 单实例验证沿用上一轮结果，**本次修复后未重跑**，发布前需重跑。真实 SMB 共享、完整安装/UI 端到端验收、托盘菜单实机点击与开机自启注册仍需人工完成，不要把这些能力描述成已验收。
 
 **不要**：编造不存在的测试命令，或把未真正执行的命令写成“已通过”。先跑，再写结论。
 

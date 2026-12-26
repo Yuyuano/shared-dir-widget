@@ -232,7 +232,7 @@ impl PendingQueue {
     /// 当前 Pending 的展示路径，按折叠路径排序，便于诊断与测试稳定比较。
     ///
     /// 该函数会克隆并排序全部路径，**不要**在周期性状态发布的热路径上调用；
-    /// 只需要计数时用 [`PendingQueue::len`]。
+    /// 只需要计数时用 [`PendingQueue::len`]，需要遍历时用 [`PendingQueue::display_paths`]。
     pub fn paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
             .internal
@@ -241,6 +241,12 @@ impl PendingQueue {
             .collect();
         paths.sort_by_key(|path| fold_path(path));
         paths
+    }
+
+    /// 零拷贝遍历当前 Pending 的展示路径（顺序不保证）。
+    /// 用于周期性检查与状态统计等热路径，避免克隆并排序整张表。
+    pub fn display_paths(&self) -> impl Iterator<Item = &Path> {
+        self.internal.values().map(|item| item.display.as_path())
     }
 
     /// 对 `path` 执行一轮稳定检查。
@@ -316,10 +322,9 @@ impl PendingQueue {
                     .first()
                     .map(|(seq, key)| (*seq, key.clone()))
             });
-        let Some((seq, key)) = victim else {
+        let Some((_, key)) = victim else {
             return;
         };
-        let _ = seq;
         if let Some(item) = self.internal.remove(&key) {
             self.unindex(&key, item.kind, item.seq);
             // 淘汰即“从未宣告过的路径”永久丢失：`Added` 再也不会补报，`Modified`

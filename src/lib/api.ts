@@ -44,6 +44,8 @@ export interface ScanStatus {
   detail: string | null;
   /** 用户是否暂停了监控。 */
   paused: boolean;
+  /** 变更历史写入 / 清理失败时的最近错误（正常为 null）。 */
+  historyError: string | null;
 }
 
 /** `probe_roots` 的单项结果。 */

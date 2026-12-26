@@ -4,6 +4,7 @@
 //! directly. The engine/reconciler owns the only write path into the index.
 
 use super::DirShard;
+use crate::exclude::ExcludeRules;
 use crate::pathutil::{fold_name, normalize_root};
 use crate::winfs;
 use rayon::prelude::*;
@@ -50,12 +51,16 @@ pub struct StreamSummary {
 /// 从而把全量校验的峰值内存压到“当前层 + 已提交分片”。`on_event` 在枚举线程上
 /// 同步调用，必须是短小的非阻塞操作（把分片塞进 channel 或直接 diff+提交）。
 ///
+/// `exclude` 命中的条目在枚举阶段就被过滤：既不进入分片、不计入条目上限，目录
+/// 也不会被继续下探，因此被排除的大目录不会拖慢建树或触发超限。
+///
 /// `cancel` 为真时尽快停止并返回 `cancelled = true`，已交出的分片由调用方决定如何
 /// 处理（应当丢弃或回滚，不得当成一次完整扫描）。
 pub fn stream<F>(
     root: &Path,
     max_entries: usize,
     cancel: &AtomicBool,
+    exclude: &ExcludeRules,
     mut on_event: F,
 ) -> StreamSummary
 where
@@ -78,7 +83,7 @@ where
         }
     }
 
-    let mut frontier = vec![root];
+    let mut frontier = vec![root.clone()];
     while !frontier.is_empty() {
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
@@ -88,7 +93,7 @@ where
         let scans: Vec<DirScan> = frontier
             .par_iter()
             .cloned()
-            .map(scan_dir)
+            .map(|dir| scan_dir(&root, dir, exclude))
             .collect::<Vec<_>>();
 
         let mut next = Vec::new();
@@ -141,10 +146,16 @@ pub fn build(root: &Path, max_entries: usize, cancel: &AtomicBool) -> BuildOutco
         root: root.clone(),
         ..BuildOutcome::default()
     };
-    let summary = stream(&root, max_entries, cancel, |event| match event {
-        BuildStep::Shard(shard) => outcome.shards.push(shard),
-        BuildStep::Failed(dir) => outcome.failed_dirs.push(dir),
-    });
+    let summary = stream(
+        &root,
+        max_entries,
+        cancel,
+        &ExcludeRules::empty(),
+        |event| match event {
+            BuildStep::Shard(shard) => outcome.shards.push(shard),
+            BuildStep::Failed(dir) => outcome.failed_dirs.push(dir),
+        },
+    );
     outcome.total_entries = summary.total_entries;
     outcome.oversize = summary.oversize;
     outcome.cancelled = summary.cancelled;
@@ -156,12 +167,15 @@ struct DirScan {
     result: std::io::Result<(DirShard, Vec<PathBuf>)>,
 }
 
-fn scan_dir(dir: PathBuf) -> DirScan {
+fn scan_dir(root: &Path, dir: PathBuf, exclude: &ExcludeRules) -> DirScan {
     let result = (|| {
         let entries = winfs::read_dir_entries(&dir)?;
         let mut children = HashMap::with_capacity(entries.len());
         let mut subdirs = Vec::new();
         for (entry, reparse) in entries {
+            if exclude.matches_entry(root, &dir, &entry.name, entry.is_dir) {
+                continue;
+            }
             if entry.is_dir && !reparse {
                 subdirs.push(dir.join(&entry.name));
             }
@@ -247,6 +261,7 @@ mod tests {
             dir.path(),
             100,
             &AtomicBool::new(false),
+            &ExcludeRules::empty(),
             |step| match step {
                 BuildStep::Shard(shard) => seen.push(shard.path),
                 BuildStep::Failed(path) => panic!("unexpected failure: {}", path.display()),
@@ -263,11 +278,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
         let mut failed = Vec::new();
-        let summary = stream(&missing, 100, &AtomicBool::new(false), |step| {
-            if let BuildStep::Failed(path) = step {
-                failed.push(path);
-            }
-        });
+        let summary = stream(
+            &missing,
+            100,
+            &AtomicBool::new(false),
+            &ExcludeRules::empty(),
+            |step| {
+                if let BuildStep::Failed(path) = step {
+                    failed.push(path);
+                }
+            },
+        );
         assert!(!summary.any_shard);
         assert_eq!(failed, vec![missing]);
     }
@@ -277,8 +298,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), b"a").unwrap();
         let cancel = AtomicBool::new(true);
-        let summary = stream(dir.path(), 100, &cancel, |_| {});
+        let summary = stream(dir.path(), 100, &cancel, &ExcludeRules::empty(), |_| {});
         assert!(summary.cancelled);
         assert!(!summary.any_shard);
+    }
+
+    #[test]
+    fn stream_filters_excluded_entries_and_prunes_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("keep.txt"), b"k").unwrap();
+        fs::write(dir.path().join("noise.tmp"), b"n").unwrap();
+        fs::create_dir(dir.path().join("node_modules")).unwrap();
+        fs::write(dir.path().join("node_modules").join("deep.js"), b"j").unwrap();
+
+        let raw = vec!["*.tmp".to_string(), "node_modules\\**".to_string()];
+        let (exclude, errors) = ExcludeRules::compile(&raw);
+        assert!(errors.is_empty());
+
+        let mut shards = Vec::new();
+        let summary = stream(
+            dir.path(),
+            100,
+            &AtomicBool::new(false),
+            &exclude,
+            |step| match step {
+                BuildStep::Shard(shard) => shards.push(shard),
+                BuildStep::Failed(path) => panic!("unexpected failure: {}", path.display()),
+            },
+        );
+        assert!(!summary.oversize);
+        assert_eq!(summary.total_entries, 1, "排除项不计入条目数");
+        assert_eq!(shards.len(), 1, "被排除目录不再下探");
+        let children: Vec<&str> = shards[0]
+            .children
+            .values()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(children, vec!["keep.txt"]);
     }
 }

@@ -41,7 +41,8 @@
 | `src-tauri/src/**` 单测 | 差集、Pending（含满载淘汰与 O(1) 计数）、emit 合并表、路径规范化与越界拒绝、通知解析、配置校验、history 滚动与损坏行 |
 | `src-tauri/tests/engine_smoke.rs` | 本地新增 / 修改 / 改名 / 删除 / 检索 |
 | `src-tauri/tests/engine_offline.rs` | 离线 → 恢复补报且不重启 |
-| `src-tauri/tests/engine_reliability.rs` | 启动不误报、单文件删除最终确认、排除规则、暂停与恢复、拖入目录发现内部文件、每根诊断、`removed.isDir`、stop 及时返回、目录删除不误报幽灵条目 |
+| `src-tauri/tests/engine_reliability.rs` | 启动不误报、单文件删除最终确认、排除规则（含全量后索引断言）、暂停与恢复、暂停中止全量扫描不 flush、拖入目录发现内部文件、每根诊断、`removed.isDir`、stop 及时返回、目录删除不误报幽灵条目 |
+| 前端 hook / lib 测试 | reducer 历史恢复 / 暂停 / `removed.isDir`、筛选与 CSV、右键忽略建议、排除规则解析（字符类内逗号）、通知分类（仅真实恢复通知、前台 / 暂停 / 未授权降噪） |
 
 ## 4. 集成测试（本地 NTFS）
 
@@ -107,8 +108,8 @@
 | Pending 期间消失 | 创建后立刻删除 | 无事件，索引清理 |
 | Pending 满载 | 插入超过容量 | 淘汰最旧 `Added`、`pendingDropped` 递增、容量严格不超 |
 | 全量命中骤降 | 枚举返回残缺目录 | 记候选、逐条 re-stat、不误报删除 |
-| 通知通道满 | 引擎长任务期间灌入大量提示 | watcher 不阻塞、补发 `Untrusted`、全量兜底 |
-| 暂停 | 暂停期间增删文件 | 无事件；恢复后补报且不漏 |
+| 通知通道满 | 引擎长任务期间灌入大量提示 / 单测占满有界通道 | watcher 不阻塞、置位 `OverflowSignal`、引擎强制全量兜底（`rdcw` 单测 + `engine` 单测覆盖） |
+| 暂停 | 暂停期间增删文件 / 暂停打断全量扫描 | 无事件（含中止进行中扫描）；恢复后补报且不漏 |
 | Emitter 背压 | 持续灌入 | 不 OOM、不阻塞超过阈值 |
 | 停止时仍有事件 | stop 后继续投递 | 事件被丢弃/不再 emit |
 

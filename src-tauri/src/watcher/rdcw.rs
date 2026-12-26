@@ -607,9 +607,7 @@ fn read_loop(
     root: &Path,
     tx: &Sender<WatcherMsg>,
     stop: &StopToken,
-    // 通道满时引擎侧会收到补发的 `Untrusted`；这里不需要额外状态，保留参数以便
-    // 未来把溢出次数统计进 watcher 侧诊断。
-    _overflow: &OverflowSignal,
+    overflow: &OverflowSignal,
     directory: OwnedHandle,
     io_event: OwnedHandle,
 ) -> Result<(), String> {
@@ -671,7 +669,7 @@ fn read_loop(
                     break;
                 }
                 Win32ErrorClass::Overflow => {
-                    if !send_untrusted(tx, root, "notification buffer overflow") {
+                    if !send_untrusted(tx, overflow, root, "notification buffer overflow") {
                         break;
                     }
                     continue;
@@ -681,7 +679,7 @@ fn read_loop(
                     // handle alive (idle) so the engine does not mistake a
                     // normal exit for a dead watcher. Polling owns detection
                     // until the root is rebuilt.
-                    if send_untrusted(tx, root, "notification unsupported") {
+                    if send_untrusted(tx, overflow, root, "notification unsupported") {
                         wait_for_stop(stop_event_handle);
                     }
                     break;
@@ -713,7 +711,12 @@ fn read_loop(
                         if stop.is_stopped() {
                             break;
                         }
-                        if !send_untrusted(tx, root, "directory notification returned no data") {
+                        if !send_untrusted(
+                            tx,
+                            overflow,
+                            root,
+                            "directory notification returned no data",
+                        ) {
                             break;
                         }
                         continue;
@@ -728,7 +731,7 @@ fn read_loop(
 
                     let mut receiver_alive = true;
                     for message in resolve_notifications(root, notification) {
-                        if !send_resolved(tx, root, message) {
+                        if !send_resolved(tx, overflow, root, message) {
                             receiver_alive = false;
                             break;
                         }
@@ -746,12 +749,12 @@ fn read_loop(
                         break;
                     }
                     Win32ErrorClass::Overflow => {
-                        if !send_untrusted(tx, root, "notification buffer overflow") {
+                        if !send_untrusted(tx, overflow, root, "notification buffer overflow") {
                             break;
                         }
                     }
                     Win32ErrorClass::Unsupported => {
-                        if send_untrusted(tx, root, "notification unsupported") {
+                        if send_untrusted(tx, overflow, root, "notification unsupported") {
                             wait_for_stop(stop_event_handle);
                         }
                         break;
@@ -834,9 +837,15 @@ fn wait_for_stop(stop_event: HANDLE) {
 }
 
 #[cfg(windows)]
-fn send_untrusted(tx: &Sender<WatcherMsg>, root: &Path, reason: &str) -> bool {
+fn send_untrusted(
+    tx: &Sender<WatcherMsg>,
+    overflow: &OverflowSignal,
+    root: &Path,
+    reason: &str,
+) -> bool {
     send_or_overflow(
         tx,
+        overflow,
         WatcherMsg::Untrusted {
             root: root.to_path_buf(),
             reason: reason.to_string(),
@@ -857,10 +866,17 @@ fn blocking_send(tx: &Sender<WatcherMsg>, message: WatcherMsg) -> bool {
 ///
 /// 通知线程绝不能阻塞在发送上：队列被塞满说明引擎正在做长任务（全量校验 / 离线
 /// 恢复），此时最省事也最正确的做法是让引擎稍后做一次全量校验。
-fn send_or_overflow(tx: &Sender<WatcherMsg>, message: WatcherMsg) -> bool {
+fn send_or_overflow(
+    tx: &Sender<WatcherMsg>,
+    overflow: &OverflowSignal,
+    message: WatcherMsg,
+) -> bool {
     match tx.try_send(message) {
         Ok(()) => true,
         Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) => {
+            // 先置位共享溢出信号：即使下面补发的 `Untrusted` 因通道仍满而失败，
+            // 引擎也会通过 `OverflowSignal::take()` 发现溢出并强制一次全量校验。
+            overflow.trip();
             mark_overflow(tx, &dropped);
             true
         }
@@ -885,7 +901,12 @@ fn mark_overflow(tx: &Sender<WatcherMsg>, dropped: &WatcherMsg) {
     });
 }
 
-fn send_resolved(tx: &Sender<WatcherMsg>, root: &Path, message: ResolvedMsg) -> bool {
+fn send_resolved(
+    tx: &Sender<WatcherMsg>,
+    overflow: &OverflowSignal,
+    root: &Path,
+    message: ResolvedMsg,
+) -> bool {
     let message = match message {
         ResolvedMsg::Dirty { dir } => WatcherMsg::Dirty {
             root: root.to_path_buf(),
@@ -901,7 +922,7 @@ fn send_resolved(tx: &Sender<WatcherMsg>, root: &Path, message: ResolvedMsg) -> 
             reason,
         },
     };
-    send_or_overflow(tx, message)
+    send_or_overflow(tx, overflow, message)
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,5 +1361,42 @@ mod tests {
             }
         }
         assert!(stopped, "watcher thread did not report Stopped");
+    }
+
+    #[test]
+    fn full_channel_trips_overflow_signal_without_blocking() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let overflow = OverflowSignal::new();
+        let root = PathBuf::from("\\\\server\\share");
+
+        // 先占满唯一的槽位。
+        tx.try_send(WatcherMsg::Dirty {
+            root: root.clone(),
+            dir: root.clone(),
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let accepted = send_or_overflow(
+            &tx,
+            &overflow,
+            WatcherMsg::Dirty {
+                root: root.clone(),
+                dir: root.clone(),
+            },
+        );
+        assert!(accepted, "通道满时不应阻塞或终止 watcher");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "send_or_overflow blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(overflow.take(), "通道满必须置位 OverflowSignal");
+        assert!(!overflow.take(), "take() 读取后应清除标志");
+
+        // 槽位里仍是第一条消息；补发的 Untrusted 因通道满被丢弃，但信号已置位。
+        let first = rx.try_recv().expect("原始消息仍在队列里");
+        assert!(matches!(first, WatcherMsg::Dirty { .. }));
+        assert!(rx.try_recv().is_err());
     }
 }

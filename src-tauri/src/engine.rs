@@ -28,7 +28,7 @@ use crate::reconcile::{
     stability::{PendingKind, PendingOutcome, PendingQueue},
 };
 use crate::scheduler::{aggregate_state, FullScanSchedule};
-use crate::watcher::{self, WatcherHandle, WatcherMsg};
+use crate::watcher::{self, OverflowSignal, WatcherHandle, WatcherMsg};
 use crate::winfs;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -292,6 +292,8 @@ struct RootRuntime {
     /// 信号来源模式：与 `untrusted` 不同，它跨全量校验保持，只有重建 watcher 才清除。
     signal_mode: SignalMode,
     watcher: Option<WatcherHandle>,
+    /// 与当前 watcher 共享的通道满信号；由引擎周期性 `take()` 并升级为全量校验。
+    overflow: Option<Arc<OverflowSignal>>,
     dirty: VecDeque<PathBuf>,
     dirty_keys: HashSet<PathBuf>,
     rename_hints: VecDeque<(PathBuf, PathBuf)>,
@@ -319,6 +321,7 @@ impl RootRuntime {
             disabled: false,
             signal_mode: SignalMode::Notify,
             watcher: None,
+            overflow: None,
             dirty: VecDeque::new(),
             dirty_keys: HashSet::new(),
             rename_hints: VecDeque::new(),
@@ -352,10 +355,16 @@ impl RootRuntime {
         let key = fold_path(&dir);
         if self.dirty_keys.insert(key) {
             if self.dirty.len() >= DIRTY_CAP {
+                // 触顶：丢弃细粒度脏目录并降级为“根脏 + 强制全量校验”，
+                // 同时标记通知不可信，避免这个窗口内继续做删除判定。
                 self.dirty.clear();
                 self.dirty_keys.clear();
                 self.dirty.push_back(self.root.clone());
                 self.dirty_keys.insert(fold_path(&self.root));
+                self.untrusted = true;
+                self.untrusted_count = self.untrusted_count.saturating_add(1);
+                self.detail = Some("脏目录积压过多，已降级为全量校验".to_string());
+                self.schedule.force(Instant::now());
             } else {
                 self.dirty.push_back(dir);
             }
@@ -518,6 +527,7 @@ impl Runtime {
         let root = self.roots[index].root.clone();
         match watcher::start(&root, self.watcher_tx.clone()) {
             Ok(handle) => {
+                self.roots[index].overflow = Some(handle.overflow_signal());
                 self.roots[index].watcher = Some(handle);
                 if self.roots[index].signal_mode.is_poll_only() {
                     // 重建成功：恢复实时模式，清掉降级说明。
@@ -528,6 +538,7 @@ impl Runtime {
                 }
             }
             Err(error) => {
+                self.roots[index].overflow = None;
                 self.roots[index].degrade(format!("通知不可用，仅轮询：{error}"));
                 self.emit_status_if_changed();
             }
@@ -536,6 +547,7 @@ impl Runtime {
 
     async fn on_tick(&mut self) {
         self.drain_watcher_messages();
+        self.check_overflow_signals();
         // 重命名线索必须先于父目录差集：否则脏目录扫描会把改名拆成“删 + 增”。
         self.process_renames(RENAME_BUDGET_PER_TICK);
         self.process_dirty(DIRTY_BUDGET_PER_TICK);
@@ -545,6 +557,22 @@ impl Runtime {
         if self.last_status_publish.elapsed() >= STATUS_PUBLISH_INTERVAL {
             self.publish_status();
             self.last_status_publish = Instant::now();
+        }
+    }
+
+    /// 检查 watcher 通道满信号：一旦溢出，升级为不可信并强制一次全量校验。
+    fn check_overflow_signals(&mut self) {
+        for root in &mut self.roots {
+            let Some(signal) = &root.overflow else {
+                continue;
+            };
+            if !signal.take() {
+                continue;
+            }
+            root.untrusted = true;
+            root.untrusted_count = root.untrusted_count.saturating_add(1);
+            root.detail = Some("通知队列已满，等待全量校验".to_string());
+            root.schedule.force(Instant::now());
         }
     }
 
@@ -558,7 +586,9 @@ impl Runtime {
         match message {
             WatcherMsg::Dirty { root, dir } => {
                 if let Some(index) = self.root_index(&root) {
-                    if self.roots[index].state != ScanState::Online || self.roots[index].disabled {
+                    // 离线根已停 watcher；`Indexing`（建树 / 全量 / 恢复）期间仍要
+                    // 接收并累积脏目录，补齐枚举与监听之间的时间差。
+                    if self.roots[index].state == ScanState::Offline || self.roots[index].disabled {
                         return;
                     }
                     // 服务端 / 引擎都只允许根内路径进入脏队列。
@@ -574,6 +604,9 @@ impl Runtime {
             }
             WatcherMsg::Renamed { root, from, to } => {
                 if let Some(index) = self.root_index(&root) {
+                    if self.roots[index].state == ScanState::Offline || self.roots[index].disabled {
+                        return;
+                    }
                     let inside = is_within(&from, &self.roots[index].root)
                         && is_within(&to, &self.roots[index].root);
                     if !inside {
@@ -686,7 +719,7 @@ impl Runtime {
 
         let mut new_children = HashMap::with_capacity(entries.len());
         for (entry, _) in entries {
-            if self.is_excluded(&root, &dir, &entry.name) {
+            if self.is_excluded(&root, &dir, &entry.name, entry.is_dir) {
                 continue;
             }
             new_children.insert(crate::pathutil::fold_name(&entry.name), entry);
@@ -742,22 +775,11 @@ impl Runtime {
     }
 
     /// 条目是否被排除规则命中。`parent` 是所在目录，`name` 是条目名。
-    fn is_excluded(&self, root: &Path, parent: &Path, name: &str) -> bool {
-        if self.exclude.is_empty() {
-            return false;
-        }
+    fn is_excluded(&self, root: &Path, parent: &Path, name: &str, is_dir: bool) -> bool {
         // 规则对“条目名”和“相对根路径”都生效：这样 `*.tmp` 能命中所有层级，
-        // `docs\*.tmp` 也能只命中 docs 下。
-        if self.exclude.is_excluded(name) {
-            return true;
-        }
-        match crate::pathutil::strip_prefix_ci(parent, root) {
-            Some(rest) if !rest.as_os_str().is_empty() => {
-                let relative = rest.join(name);
-                self.exclude.is_excluded(&relative.to_string_lossy())
-            }
-            _ => false,
-        }
+        // `docs\*.tmp` 也能只命中 docs 下；目录额外用尾部分隔符探测一次，便于
+        // 在枚举阶段剪枝。
+        self.exclude.matches_entry(root, parent, name, is_dir)
     }
 
     /// 应用一个目录的差集。调用方负责替换分片；这里只做 Pending 记账、子树清理
@@ -770,10 +792,15 @@ impl Runtime {
         new: &HashMap<String, FileEntry>,
         allow_deletes: bool,
     ) -> Vec<(PathBuf, ChangeKind)> {
+        let root = self.roots[root_index].root.clone();
         let diff = reconcile::diff_dir(old, new);
         let mut changes = Vec::new();
 
         for entry in diff.added {
+            // 兜底过滤：任何写索引/进 Pending 的路径都不能命中排除规则。
+            if self.is_excluded(&root, dir, &entry.name, entry.is_dir) {
+                continue;
+            }
             let path = dir.join(&entry.name);
             if entry.is_dir {
                 changes.push((dir.to_path_buf(), ChangeKind::Added(entry)));
@@ -785,6 +812,9 @@ impl Runtime {
 
         for entry in diff.modified {
             if !entry.is_dir {
+                if self.is_excluded(&root, dir, &entry.name, entry.is_dir) {
+                    continue;
+                }
                 let path = dir.join(&entry.name);
                 self.pending.track(path, PendingKind::Modified, entry);
                 self.scan_pending_tracked = self.scan_pending_tracked.saturating_add(1);
@@ -831,7 +861,6 @@ impl Runtime {
         }
 
         changes.sort_by_key(|change| change_name(&change.1));
-        let _ = root_index;
         changes
     }
 
@@ -841,6 +870,11 @@ impl Runtime {
         }
         let mut remaining = budget;
         for root_index in 0..self.roots.len() {
+            if self.roots[root_index].disabled || self.roots[root_index].state == ScanState::Offline
+            {
+                self.roots[root_index].rename_hints.clear();
+                continue;
+            }
             while remaining > 0 {
                 let hint = self.roots[root_index].rename_hints.pop_front();
                 let Some((from, to)) = hint else { break };
@@ -875,6 +909,17 @@ impl Runtime {
         };
         let old_entry = self.index.find_child(&from_parent, &from_name);
         if old_entry.is_none() {
+            self.mark_parents_dirty(root_index, &from, &to);
+            return;
+        }
+
+        // 目标命中排除规则：旧路径从索引移除，但不把新路径写进索引、也不发事件。
+        if self.is_excluded(&root, &to_parent, &to_entry.name, to_entry.is_dir) {
+            self.index.remove_child(&from_parent, &from_name);
+            if old_entry.as_ref().is_some_and(|entry| entry.is_dir) {
+                self.index.remove_subtree(&from);
+            }
+            self.remove_pending_prefix(&from);
             self.mark_parents_dirty(root_index, &from, &to);
             return;
         }
@@ -924,12 +969,17 @@ impl Runtime {
             }
         }
 
-        // 只取有上限的一批，剩下的下一轮继续，避免一次性 stat 十万条把 tick 拖死。
+        // 只取有上限的一批，且只挑在线根的路径：离线根保留 Pending 不动，
+        // 避免对不可达共享反复发 stat 把阻塞线程池与 tick 拖住。
         let paths: Vec<PathBuf> = self
             .pending
-            .paths()
-            .into_iter()
+            .display_paths()
+            .filter(|path| {
+                self.root_index(path)
+                    .is_some_and(|index| self.roots[index].state == ScanState::Online)
+            })
             .take(PENDING_STAT_BUDGET)
+            .map(|path| path.to_path_buf())
             .collect();
         if paths.is_empty() {
             return;
@@ -939,7 +989,7 @@ impl Runtime {
             paths
                 .into_iter()
                 .map(|path| {
-                    let current = winfs::stat_entry(&path).ok();
+                    let current = classify_stat(winfs::stat_entry(&path));
                     (path, current)
                 })
                 .collect::<Vec<(PathBuf, Option<Option<FileEntry>>)>>()
@@ -956,7 +1006,14 @@ impl Runtime {
             if self.roots[root_index].state != ScanState::Online {
                 continue;
             }
-            let outcome = self.pending.resolve(&path, current.flatten());
+            let Some(current) = current else {
+                // stat 失败但非 NotFound：保留 Pending，记录异常，下轮重试；
+                // 绝不据此判定删除（不变量：不确定就不删）。
+                self.roots[root_index].readdir_failures =
+                    self.roots[root_index].readdir_failures.saturating_add(1);
+                continue;
+            };
+            let outcome = self.pending.resolve(&path, current);
             match outcome {
                 PendingOutcome::None => {}
                 PendingOutcome::Confirmed { path, kind, entry } => {
@@ -967,6 +1024,11 @@ impl Runtime {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| self.roots[root_index].root.clone());
+                    // 规则可能在条目等待确认期间被热更新：命中排除就不写索引、不发事件。
+                    let root = self.roots[root_index].root.clone();
+                    if self.is_excluded(&root, &parent, &entry.name, entry.is_dir) {
+                        continue;
+                    }
                     self.index.upsert_child(&parent, entry.clone());
                     let change = match kind {
                         PendingKind::Added => ChangeKind::Added(entry),
@@ -1092,12 +1154,16 @@ impl Runtime {
 
         let root = self.roots[index].root.clone();
         let max = self.config.max_entries_per_root;
-        let cancel = self.cancel.clone();
+        let exclude = self.exclude.clone();
+        // 每次扫描一个独立的取消标志：`self.cancel` 是 stop / shutdown 的单向闩锁，
+        // 不能复用来中止“暂停打断的扫描”。
+        let scan_cancel = Arc::new(AtomicBool::new(false));
+        let builder_cancel = Arc::clone(&scan_cancel);
 
         // 流式扫描：枚举在阻塞线程池，逐目录把分片交给这里 diff。
         let (tx, mut rx) = mpsc::channel::<builder::BuildStep>(64);
         let handle = tokio::task::spawn_blocking(move || {
-            builder::stream(&root, max, &cancel, |step| {
+            builder::stream(&root, max, &builder_cancel, &exclude, |step| {
                 // 通道满时阻塞枚举线程是期望行为：把背压传回扫描，而不是堆积内存。
                 let _ = tx.blocking_send(step);
             })
@@ -1110,17 +1176,18 @@ impl Runtime {
         let mut oversize = false;
         let mut cancelled = false;
 
-        // 扫描期间也要响应停止与暂停：否则 `stop_scan` 会一直排在主循环的
+        // 扫描期间也要响应停止、暂停与搜索：否则 `stop_scan` 会一直排在主循环的
         // `select!` 之外，等整个扫描结束才被处理（SMB 卡住时表现为界面挂死）。
-        // 其余命令（搜索 / 重扫 / 改配置）继续排队，扫描结束后按序处理。
+        // 搜索只读内存索引，直接返回；其余会改状态的命令排队，扫描结束后按序回放。
         let mut stop_requested = false;
+        let mut paused_abort = false;
         // 扫描期间收到的其他命令：扫描结束后按原顺序回放。
         let mut deferred: Vec<EngineCommand> = Vec::new();
         loop {
             tokio::select! {
                 received = rx.recv() => {
                     let Some(step) = received else { break };
-                    if self.cancel.load(Ordering::Relaxed) {
+                    if self.cancel.load(Ordering::Relaxed) || scan_cancel.load(Ordering::Relaxed) {
                         cancelled = true;
                         break;
                     }
@@ -1140,12 +1207,25 @@ impl Runtime {
                         Some(EngineCommand::Stop) => {
                             // 置位取消标志：枚举线程在下一个取消点退出。
                             self.cancel.store(true, Ordering::Relaxed);
+                            scan_cancel.store(true, Ordering::Relaxed);
                             stop_requested = true;
                             cancelled = true;
                             break;
                         }
                         Some(EngineCommand::SetPaused(paused)) => {
                             self.set_paused(paused);
+                            // 初始建树不产出事件，也不应被打断（否则半成品索引会在
+                            // 恢复后的全量校验里把整棵树误报成新增）；全量 / 恢复扫描
+                            // 暂停时立刻中止，避免暂停期间继续产出变更事件。
+                            if paused && !initial {
+                                scan_cancel.store(true, Ordering::Relaxed);
+                                paused_abort = true;
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        Some(EngineCommand::Search { query, limit, reply }) => {
+                            let _ = reply.send(Ok(self.search_index(&query, limit)));
                         }
                         // 其他命令留到扫描结束后处理：存起来再按时序回放，
                         // 避免在扫描中途改变根集合或并发触发第二次扫描。
@@ -1153,8 +1233,16 @@ impl Runtime {
                         None => break,
                     }
                 }
+                Some(message) = self.watcher_rx.recv() => {
+                    // 扫描期间持续消费 watcher 消息，避免有界通道被灌满后丢提示。
+                    self.handle_watcher_msg(message);
+                }
             }
         }
+        // 先丢弃接收端：提前退出（Stop / 暂停）时枚举线程可能正阻塞在
+        // `blocking_send` 上，丢弃 rx 让它立刻返回并在下一个取消点退出，避免
+        // `handle.await` 死锁。
+        drop(rx);
         // 枚举线程即使因取消提前结束，也要 join 掉，避免后台线程继续跑。
         let summary = match handle.await {
             Ok(summary) => summary,
@@ -1171,9 +1259,29 @@ impl Runtime {
             self.shutdown();
             return;
         }
-        // 回放扫描期间积压的命令（Stop 已在上面单独处理）。重扫请求只标记调度，
-        // 由下一次 `check_schedules` 统一执行，避免在本次扫描尾部递归开新扫描。
+        // 回放扫描期间积压的命令（Stop / 搜索已在上面单独处理）。重扫请求只标记
+        // 调度，由下一次 `check_schedules` 统一执行，避免在扫描尾部递归开新扫描。
         let _ = self.apply_deferred_commands(deferred);
+        if paused_abort {
+            // 暂停打断了本次扫描：不宣告数据完整、不 flush 任何已累积事件。
+            if recovering {
+                // 恢复补报被暂停：回到离线（停 watcher、清脏队列），恢复后重新走恢复流程。
+                if let Some(mut watcher) = self.roots[index].watcher.take() {
+                    watcher.stop();
+                }
+                self.roots[index].overflow = None;
+                self.roots[index].clear_dirty();
+                self.roots[index].state = ScanState::Offline;
+                self.roots[index].next_retry = Some(Instant::now());
+                self.roots[index].detail = Some("已暂停，恢复后重新补报".to_string());
+            } else {
+                self.roots[index].state = ScanState::Online;
+                self.roots[index].detail = Some("已暂停，恢复后将重新校验".to_string());
+                self.roots[index].schedule.force(Instant::now());
+            }
+            self.emit_status_if_changed();
+            return;
+        }
         if cancelled || self.shutting_down {
             // 取消的扫描不能当成完整结果：不清理、不宣告 online 数据完整。
             self.roots[index].state = ScanState::Online;
@@ -1227,6 +1335,8 @@ impl Runtime {
         self.roots[index].last_scan_ms = Some(started.elapsed().as_millis() as u64);
         self.roots[index].schedule.mark_done(Instant::now());
         self.roots[index].detail = self.compose_detail(index, failed_dirs.len());
+        // 扫描期间 watcher 通道若溢出，补一次强制全量校验（详情保留在 detail）。
+        self.check_overflow_signals();
         self.publish_status();
         self.emit_status_if_changed();
     }
@@ -1257,7 +1367,14 @@ impl Runtime {
         mode: ScanMode,
     ) -> usize {
         let mut count = 0usize;
-        for shard in batch.drain(..) {
+        let root = self.roots[index].root.clone();
+        for mut shard in batch.drain(..) {
+            // 兜底过滤：枚举层已过滤，这里再保证任何进入索引的分片不含排除项
+            // （例如规则在扫描期间被热更新）。
+            let shard_path = shard.path.clone();
+            shard.children.retain(|_, entry| {
+                !self.is_excluded(&root, &shard_path, &entry.name, entry.is_dir)
+            });
             if mode == ScanMode::Initial {
                 // 启动建树：索引为空，直接落库，不产生“全部新增”事件。
                 self.index.replace_shard(&shard.path, shard.children);
@@ -1425,6 +1542,8 @@ impl Runtime {
         if let Some(mut watcher) = self.roots[index].watcher.take() {
             watcher.stop();
         }
+        // 旧 watcher 已停止：丢弃它留下的溢出信号，避免离线期间误触发全量。
+        self.roots[index].overflow = None;
         self.roots[index].state = ScanState::Offline;
         self.roots[index].detail = Some(reason);
         self.roots[index].clear_dirty();
@@ -1481,19 +1600,17 @@ impl Runtime {
             return;
         }
         self.paused = paused;
-        self.publish_status();
-        let detail = if paused {
-            Some("已暂停：不做增量补扫与定时校验".to_string())
-        } else {
-            None
-        };
-        self.sink.emit(ScanEvent::status(ScanState::Online, detail));
         if !paused {
-            // 恢复时立刻补一次全量，避免暂停期间的变更被漏掉。
+            // 恢复时立刻补一次全量，避免暂停期间的变更被漏掉；离线根也立即重试恢复。
             for runtime in &mut self.roots {
                 runtime.schedule.force(Instant::now());
+                if runtime.state == ScanState::Offline {
+                    runtime.next_retry = Some(Instant::now());
+                }
             }
         }
+        // 用真实聚合状态发 status，不能硬编码 Online：根可能正在离线 / 索引中。
+        self.emit_status_if_changed();
     }
 
     fn apply_config(&mut self, config: ScanConfig) {
@@ -1521,7 +1638,7 @@ impl Runtime {
                 continue;
             }
             let name = change_name(&kind);
-            if self.is_excluded(&root, &parent, &name) {
+            if self.is_excluded(&root, &parent, &name, change_is_dir(&kind)) {
                 continue;
             }
             self.record_recent(&root, &parent, &kind);
@@ -1546,14 +1663,22 @@ impl Runtime {
     }
 
     fn remove_pending_prefix(&mut self, prefix: &Path) {
-        for path in self.pending.paths() {
-            if is_within(&path, prefix) {
-                self.pending.remove(&path);
-            }
+        let matches: Vec<PathBuf> = self
+            .pending
+            .display_paths()
+            .filter(|path| is_within(path, prefix))
+            .map(Path::to_path_buf)
+            .collect();
+        for path in matches {
+            self.pending.remove(&path);
         }
     }
 
     fn flush_events(&mut self) {
+        // 暂停期间不对外 flush：已累积的变更保留到恢复后再发。
+        if self.paused {
+            return;
+        }
         if self.last_flush.elapsed() < Duration::from_millis(self.config.emit_window_ms) {
             return;
         }
@@ -1566,32 +1691,36 @@ impl Runtime {
         for event in self.batcher.flush() {
             self.sink.emit(event);
         }
+        // 历史写入是批量缓冲的：每个事件窗口顺带落盘，崩溃最多丢一个窗口。
+        if let Ok(mut guard) = self.history.lock() {
+            if let Some(history) = guard.as_mut() {
+                history.flush();
+            }
+        }
     }
 
     fn publish_status(&mut self) {
         let now = Instant::now();
-        // 单次遍历统计每根条目数，避免对每个根都完整扫描一遍索引。
-        let mut per_root_entries: Vec<usize> = vec![0; self.roots.len()];
-        for shard in self.index.snapshot_shards() {
-            for (index, runtime) in self.roots.iter().enumerate() {
-                if is_within(&shard.path, &runtime.root) {
-                    per_root_entries[index] += shard.children.len();
-                    break;
-                }
-            }
-        }
-        // Pending 计数：一次分组统计，避免 `paths()` 被调用多次。
+        // 只读遍历统计每根条目数，不克隆任何索引条目。
+        let root_paths: Vec<PathBuf> = self.roots.iter().map(|root| root.root.clone()).collect();
+        let per_root_entries = self.index.entry_counts_for_roots(&root_paths);
+        // Pending 计数：一次分组统计，直接遍历内部 map，不克隆 / 排序全部路径。
         let pending_len = self.pending.len();
         let mut per_root_pending: Vec<usize> = vec![0; self.roots.len()];
         if pending_len > 0 && self.roots.len() > 1 {
-            for path in self.pending.paths() {
-                if let Some(index) = self.root_index(&path) {
+            for path in self.pending.display_paths() {
+                if let Some(index) = self.root_index(path) {
                     per_root_pending[index] += 1;
                 }
             }
         } else if pending_len > 0 {
             per_root_pending[0] = pending_len;
         }
+        let history_error = self.history.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|history| history.last_error().map(str::to_owned))
+        });
 
         let roots: Vec<RootStatus> = self
             .roots
@@ -1652,6 +1781,7 @@ impl Runtime {
             pending_count: pending_len,
             detail,
             paused: self.paused,
+            history_error,
         };
         if let Ok(mut guard) = self.status.write() {
             *guard = status;
@@ -1691,6 +1821,20 @@ impl Runtime {
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// stat 结果三态：`Some(Some(entry))` 存在、`Some(None)` 明确不存在、
+/// `None` 是非 NotFound 的 IO 错误（必须保留 Pending，绝不能当成消失）。
+fn classify_stat(result: std::io::Result<Option<FileEntry>>) -> Option<Option<FileEntry>> {
+    // `Err` 只代表非 NotFound 的 IO 错误；转成 `None` 保留 Pending，不判删除。
+    result.ok()
+}
+
+fn change_is_dir(kind: &ChangeKind) -> bool {
+    match kind {
+        ChangeKind::Added(entry) | ChangeKind::Modified(entry) => entry.is_dir,
+        ChangeKind::Removed { is_dir, .. } | ChangeKind::Moved { is_dir, .. } => *is_dir,
+    }
 }
 
 fn change_name(kind: &ChangeKind) -> String {
@@ -1739,11 +1883,66 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
         );
         let root = PathBuf::from(r"\\server\share");
-        assert!(runtime.is_excluded(&root, &root, "a.tmp"));
-        assert!(runtime.is_excluded(&root, &root.join("sub"), "b.TMP"));
-        assert!(runtime.is_excluded(&root, &root.join(r"docs\cache"), "x.log"));
-        assert!(!runtime.is_excluded(&root, &root, "a.txt"));
-        assert!(!runtime.is_excluded(&root, &root.join("docs"), "x.log"));
+        assert!(runtime.is_excluded(&root, &root, "a.tmp", false));
+        assert!(runtime.is_excluded(&root, &root.join("sub"), "b.TMP", false));
+        assert!(runtime.is_excluded(&root, &root.join(r"docs\cache"), "x.log", false));
+        assert!(!runtime.is_excluded(&root, &root, "a.txt", false));
+        assert!(!runtime.is_excluded(&root, &root.join("docs"), "x.log", false));
+    }
+
+    #[test]
+    fn stat_classification_keeps_pending_on_io_error() {
+        // 非 NotFound 的 IO 错误必须返回 None（保留 Pending），不能当成“不存在”。
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(classify_stat(Err(error)).is_none());
+        assert_eq!(classify_stat(Ok(None)), Some(None));
+        let entry = FileEntry::new(
+            "a.txt",
+            false,
+            1,
+            std::time::UNIX_EPOCH + Duration::from_secs(1),
+        );
+        assert_eq!(classify_stat(Ok(Some(entry.clone()))), Some(Some(entry)));
+    }
+
+    #[test]
+    fn overflow_signal_marks_root_untrusted_and_forces_full_scan() {
+        let config = ScanConfig {
+            roots: vec![PathBuf::from(r"\\server\share")],
+            ..ScanConfig::default()
+        };
+        let status = Arc::new(RwLock::new(ScanStatus::default()));
+        let recent = Arc::new(Mutex::new(VecDeque::new()));
+        let history = Arc::new(Mutex::new(None));
+        let (watcher_tx, watcher_rx) = mpsc::channel(WATCHER_CHANNEL_CAP);
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut runtime = Runtime::new(
+            config,
+            Arc::new(|_event: ScanEvent| {}),
+            status,
+            recent,
+            history,
+            watcher_tx,
+            watcher_rx,
+            cmd_rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        runtime.roots[0].schedule = FullScanSchedule::new(Duration::from_secs(3_600));
+        runtime.roots[0].schedule.mark_done(Instant::now());
+        assert!(!runtime.roots[0].schedule.due(Instant::now()));
+
+        let overflow = OverflowSignal::new();
+        runtime.roots[0].overflow = Some(Arc::clone(&overflow));
+        overflow.trip();
+        runtime.check_overflow_signals();
+
+        assert!(runtime.roots[0].untrusted, "溢出必须标记通知不可信");
+        assert_eq!(runtime.roots[0].untrusted_count, 1);
+        assert!(
+            runtime.roots[0].schedule.due(Instant::now()),
+            "溢出必须强制一次全量校验"
+        );
+        assert!(!overflow.take(), "take() 后标志应清除");
     }
 
     #[test]

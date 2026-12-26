@@ -21,12 +21,19 @@ pub const HISTORY_MAX_LINE_BYTES: usize = 64 * 1024;
 /// 启动恢复时最多读取的条数（前端时间线本身只保留 500 条）。
 pub const HISTORY_RESTORE_LIMIT: usize = 500;
 
+/// 单次落盘最多合并的记录数：引擎在事件窗口 flush 时统一写入，避免大拷贝时
+/// 每条确认变更都 open/write/close 一次。
+pub const HISTORY_BUFFER_LINES: usize = 64;
+
 /// 只追加的变更历史文件。
 pub struct ChangeHistory {
     path: PathBuf,
     /// 当前文件里的行数；用于判断何时压缩。
     lines: usize,
     last_error: Option<String>,
+    /// 尚未落盘的 JSONL 片段（由 `flush` 批量写入）。
+    buffer: String,
+    buffered: usize,
 }
 
 impl ChangeHistory {
@@ -37,6 +44,8 @@ impl ChangeHistory {
             path,
             lines,
             last_error: None,
+            buffer: String::new(),
+            buffered: 0,
         }
     }
 
@@ -48,11 +57,29 @@ impl ChangeHistory {
         self.last_error.as_deref()
     }
 
-    /// 追加一条已确认变更。失败只记录错误，不影响调用方。
+    /// 追加一条已确认变更到内存缓冲；达到批量或文件行数上限时落盘。
+    /// 失败只记录错误，不影响调用方。
     pub fn append(&mut self, dto: &ChangeDto) {
         let Ok(line) = serde_json::to_string(dto) else {
             return;
         };
+        self.buffer.push_str(&line);
+        self.buffer.push('\n');
+        self.buffered += 1;
+        if self.buffered >= HISTORY_BUFFER_LINES
+            || self.lines.saturating_add(self.buffered) > HISTORY_MAX_LINES
+        {
+            self.flush();
+        }
+    }
+
+    /// 把缓冲区里的记录一次性追加到文件；失败只记录错误。
+    pub fn flush(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let data = std::mem::take(&mut self.buffer);
+        let buffered = std::mem::replace(&mut self.buffered, 0);
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -61,15 +88,13 @@ impl ChangeHistory {
             .append(true)
             .open(&self.path)
             .and_then(|mut file| {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
-                // 不强制 sync：历史只是体验增强，崩溃丢最后几条可以接受，
-                // 每次 fsync 会让大拷贝时的事件写入变慢。
+                file.write_all(data.as_bytes())?;
+                // 不强制 sync：历史只是体验增强，崩溃最多丢最后一个窗口，可以接受。
                 Ok(())
             });
         match result {
             Ok(()) => {
-                self.lines += 1;
+                self.lines = self.lines.saturating_add(buffered);
                 self.last_error = None;
                 if self.lines > HISTORY_MAX_LINES {
                     self.compact();
@@ -107,8 +132,10 @@ impl ChangeHistory {
         std::fs::rename(&tmp, &self.path)
     }
 
-    /// 清空历史（设置里“清除历史”用）。
+    /// 清空历史（设置里“清除历史”用）。缓冲区记录一并丢弃。
     pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.buffered = 0;
         match std::fs::remove_file(&self.path) {
             Ok(()) => {
                 self.lines = 0;
@@ -125,6 +152,9 @@ impl ChangeHistory {
 }
 
 /// 读取最近 `limit` 条记录（按写入顺序，最旧在前）。损坏行与超长行被跳过。
+///
+/// 单行长度上限在读取阶段就生效：超过 `HISTORY_MAX_LINE_BYTES` 的行会边读边丢弃，
+/// 不会先整行读进内存再检查。
 pub fn read_history(path: &Path, limit: usize) -> std::io::Result<Vec<ChangeDto>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -132,25 +162,65 @@ pub fn read_history(path: &Path, limit: usize) -> std::io::Result<Vec<ChangeDto>
         Err(error) => return Err(error),
     };
     let mut ring: VecDeque<ChangeDto> = VecDeque::with_capacity(limit.min(1_024));
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        if line.is_empty() || line.len() > HISTORY_MAX_LINE_BYTES {
-            continue;
+    let mut reader = BufReader::new(file);
+    for_each_bounded_line(&mut reader, HISTORY_MAX_LINE_BYTES, |line| {
+        if line.is_empty() || limit == 0 {
+            return;
         }
-        let Ok(dto) = serde_json::from_str::<ChangeDto>(&line) else {
-            // 损坏行（截断、手工编辑）跳过，不打断其余记录。
-            continue;
+        let Ok(text) = std::str::from_utf8(line) else {
+            return;
         };
-        if limit == 0 {
-            continue;
-        }
+        let Ok(dto) = serde_json::from_str::<ChangeDto>(text) else {
+            // 损坏行（截断、手工编辑）跳过，不打断其余记录。
+            return;
+        };
         ring.push_back(dto);
         if ring.len() > limit {
             ring.pop_front();
         }
-    }
+    })?;
     Ok(ring.into())
+}
+
+/// 逐行读取，单行超过 `max_bytes` 时丢弃整行并继续，不会把超长行读进内存。
+fn for_each_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    mut on_line: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let chunk_len = newline.unwrap_or(available.len());
+        if !oversized {
+            if line.len().saturating_add(chunk_len) > max_bytes {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..chunk_len]);
+            }
+        }
+        let consumed = chunk_len + usize::from(newline.is_some());
+        reader.consume(consumed);
+        if newline.is_some() {
+            if !oversized {
+                let trimmed = line.strip_suffix(b"\r").unwrap_or(&line);
+                on_line(trimmed);
+            }
+            line.clear();
+            oversized = false;
+        }
+    }
+    if !oversized && !line.is_empty() {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(&line);
+        on_line(trimmed);
+    }
+    Ok(())
 }
 
 fn count_lines(path: &Path) -> std::io::Result<usize> {
@@ -159,7 +229,25 @@ fn count_lines(path: &Path) -> std::io::Result<usize> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
-    Ok(BufReader::new(file).lines().count())
+    let mut reader = BufReader::new(file);
+    let mut count = 0usize;
+    let mut last_byte = 0u8;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        any = true;
+        count += available.iter().filter(|&&byte| byte == b'\n').count();
+        last_byte = available.last().copied().unwrap_or(0);
+        let len = available.len();
+        reader.consume(len);
+    }
+    if any && last_byte != b'\n' {
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -186,12 +274,37 @@ mod tests {
         let mut history = ChangeHistory::open(path.clone());
         history.append(&dto("a.txt"));
         history.append(&dto("b.txt"));
+        history.flush();
 
         let records = read_history(&path, 10).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].name, "a.txt");
         assert_eq!(records[1].name, "b.txt");
         assert!(history.last_error().is_none());
+    }
+
+    #[test]
+    fn append_buffers_until_flush_or_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut history = ChangeHistory::open(path.clone());
+        history.append(&dto("buffered.txt"));
+        // 未达批量阈值：还在内存缓冲里，文件尚未创建。
+        assert!(!path.exists());
+        history.flush();
+        assert!(path.exists());
+        let records = read_history(&path, 10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "buffered.txt");
+
+        // 达到批量阈值后自动落盘。
+        for index in 0..HISTORY_BUFFER_LINES {
+            history.append(&dto(&format!("batch-{index}.txt")));
+        }
+        assert_eq!(
+            read_history(&path, 1_000).unwrap().len(),
+            HISTORY_BUFFER_LINES + 1
+        );
     }
 
     #[test]
@@ -202,6 +315,7 @@ mod tests {
         for index in 0..20 {
             history.append(&dto(&format!("{index}.txt")));
         }
+        history.flush();
         let records = read_history(&path, 5).unwrap();
         assert_eq!(records.len(), 5);
         assert_eq!(records[0].name, "15.txt");
@@ -241,6 +355,7 @@ mod tests {
         let path = dir.path().join("history.jsonl");
         let mut history = ChangeHistory::open(path.clone());
         history.append(&dto("a.txt"));
+        history.flush();
         assert!(path.exists());
         history.clear();
         assert!(!path.exists());
@@ -263,6 +378,7 @@ mod tests {
 
         let mut history = ChangeHistory::open(path.clone());
         history.append(&dto("trigger.txt"));
+        history.flush();
         // 压缩后文件应远小于原始行数。
         let count = count_lines(&path).unwrap();
         assert!(count <= HISTORY_MAX_LINES, "file has {count} lines");
@@ -271,5 +387,21 @@ mod tests {
             records.last().map(|record| record.name.as_str()),
             Some("trigger.txt")
         );
+    }
+
+    #[test]
+    fn oversized_line_without_newline_does_not_exhaust_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut text = String::new();
+        text.push_str(&serde_json::to_string(&dto("ok.txt")).unwrap());
+        text.push('\n');
+        // 一条远超上限、且没有换行的“行”。
+        text.push_str(&"x".repeat(HISTORY_MAX_LINE_BYTES * 4));
+        std::fs::write(&path, text).unwrap();
+
+        let records = read_history(&path, 10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "ok.txt");
     }
 }

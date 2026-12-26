@@ -461,3 +461,109 @@ async fn no_bogus_deletions_when_a_directory_becomes_unreadable() {
 
     engine.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn excluded_entries_stay_out_of_index_after_startup_and_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
+    std::fs::write(dir.path().join("noise.tmp"), b"n").unwrap();
+    std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+    std::fs::write(dir.path().join("node_modules").join("deep.js"), b"j").unwrap();
+
+    let config = ScanConfig {
+        exclude_patterns: vec!["*.tmp".into(), "node_modules\\**".into()],
+        ..config_for(dir.path())
+    };
+    let collector = Arc::new(Collector::default());
+    let engine = Engine::start(config, collector.clone())
+        .await
+        .expect("engine should start");
+    wait_until(
+        || engine.status().state() == ScanState::Online,
+        "engine online",
+    )
+    .await;
+
+    // 启动建树：排除项不进索引。
+    assert_eq!(engine.status().roots[0].total_entries, 1);
+    assert!(engine.search("noise".into(), 10).await.unwrap().is_empty());
+    assert!(engine.search("deep".into(), 10).await.unwrap().is_empty());
+    assert_eq!(engine.search("keep".into(), 10).await.unwrap().len(), 1);
+
+    // 再触发一次全量校验，排除项仍必须留在索引之外。
+    let first_scan = engine.status().roots[0].last_full_scan_at.clone();
+    engine.rescan(None).unwrap();
+    wait_until(
+        || engine.status().roots[0].last_full_scan_at != first_scan,
+        "full scan completed",
+    )
+    .await;
+    assert_eq!(
+        engine.status().roots[0].total_entries,
+        1,
+        "全量校验不得把排除项写进索引"
+    );
+    assert!(engine.search("noise".into(), 10).await.unwrap().is_empty());
+    assert!(engine.search("deep".into(), 10).await.unwrap().is_empty());
+
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_during_full_scan_suppresses_events_until_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let collector = Arc::new(Collector::default());
+    let config = ScanConfig {
+        poll_full_interval_secs: 3_600,
+        ..config_for(dir.path())
+    };
+    let engine = Engine::start(config, collector.clone())
+        .await
+        .expect("engine should start");
+    wait_until(
+        || engine.status().state() == ScanState::Online,
+        "engine online",
+    )
+    .await;
+
+    // 准备足够多的待发现目录，确保全量扫描跨越暂停命令的到达时间。
+    for index in 0..3_000 {
+        let nested = dir.path().join(format!("paused-{index}"));
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("f.txt"), b"x").unwrap();
+    }
+    engine.rescan(None).unwrap();
+    wait_until(
+        || engine.status().state() == ScanState::Indexing,
+        "full scan started",
+    )
+    .await;
+    engine.set_paused(true).unwrap();
+    wait_until(|| engine.status().paused, "paused").await;
+    // 等暂停打断扫描并落定状态事件（state 回到 Online），再统计“暂停期间”的事件增量。
+    wait_until(
+        || engine.status().state() == ScanState::Online,
+        "scan aborted by pause",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let paused_at = collector.snapshot().len();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        collector.snapshot().len(),
+        paused_at,
+        "暂停期间不得继续 flush 全量扫描事件；events = {:#?}",
+        collector.snapshot()
+    );
+
+    // 恢复后强制全量补扫，变更必须补报（大批量会聚合为 batch 事件）。
+    engine.set_paused(false).unwrap();
+    wait_until(
+        || collector.snapshot().len() > paused_at,
+        "events reported after resume",
+    )
+    .await;
+
+    engine.stop().await;
+}

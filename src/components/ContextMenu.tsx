@@ -1,5 +1,5 @@
 /**
- * 文件操作右键菜单：打开/运行、在资源管理器中显示、复制路径、复制相对路径，
+ * 文件操作右键菜单：打开/运行、在资源管理器中显示、复制完整路径、复制名称，
  * 以及“按扩展名忽略”这类快捷排除规则。
  *
  * 所有路径操作都走 `open_path`（后端校验），菜单本身不拼 shell 命令，也不写配置：
@@ -76,8 +76,8 @@ export function ContextMenu({ target, onClose, onError, onSuggestExclude }: Cont
     if (!ok) onError('复制失败');
   };
 
-  const relative = (): string => {
-    // 以最后一个分隔符为界，给出“目录\文件名”里最常用的一段。
+  const baseName = (): string => {
+    // 以最后一个分隔符为界，只取条目名称（不含目录）。
     const index = Math.max(target.path.lastIndexOf('\\'), target.path.lastIndexOf('/'));
     return index >= 0 ? target.path.slice(index + 1) : target.path;
   };
@@ -133,7 +133,7 @@ export function ContextMenu({ target, onClose, onError, onSuggestExclude }: Cont
         className="context-menu__item"
         role="menuitem"
         onClick={() => {
-          void copy(relative());
+          void copy(baseName());
         }}
       >
         <CopyIcon size={14} />

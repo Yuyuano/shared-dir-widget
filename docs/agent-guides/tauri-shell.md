@@ -147,8 +147,8 @@ fn open_path(path: String, action: String) -> Result<(), String>;
 | `set_paused(paused)` | 暂停 / 恢复 | 暂停时不做增量补扫与定时校验；重启引擎后由 `AppState` 恢复 |
 | `get_history(limit)` | 读取持久化历史 | 引擎未启动也可用，直接读 JSONL |
 | `clear_history()` | 清空历史文件 | 引擎在跑时走引擎句柄，避免文件被写回 |
-| `probe_roots(roots)` | 可达性预检 | `spawn_blocking`，绝不阻塞 UI |
-| `export_config()` / `import_config(payload)` | 配置分享 | 带 `format` + `version`，拒绝未知格式与更高版本 |
+| `probe_roots(roots)` | 可达性预检 | `spawn_blocking`，绝不阻塞 UI；阻塞任务异常时逐根返回可读失败项 |
+| `export_config()` / `import_config(payload)` | 配置分享 | 带 `format` + `version`，拒绝未知格式与更高版本；`import_config` 只解析校验，不落盘，由前端放入草稿并在保存时统一写入 |
 | `get_autostart()` / `set_autostart(enabled)` | 开机自启 | HKCU Run，无需管理员 |
 
 `open_path` / `browse_dir` 已改为 `async`：校验（含 `canonicalize`）与 IO 在同一个
@@ -171,6 +171,7 @@ pub struct ScanConfig {
     pub huge_batch_threshold: usize,  // 200_000
     pub emit_window_ms: u64,          // 500
     pub max_entries_per_root: usize,  // 500_000
+    pub exclude_patterns: Vec<String>, // []
 }
 ```
 
@@ -186,6 +187,7 @@ pub struct ScanConfig {
 | `huge_batch_threshold` | `>= batch_threshold` 且 `<= 5_000_000` |
 | `emit_window_ms` | `100..=5_000` |
 | `max_entries_per_root` | `1_000..=5_000_000` |
+| `exclude_patterns` | 每条 ≤200 字符、最多 64 条、可编译的 glob；非法规则拒绝保存（`excludePatterns:` 前缀报错） |
 
 持久化：
 
@@ -200,8 +202,9 @@ pub struct ScanConfig {
   避免同一共享被两个进程重复监控、出现两套托盘与双倍通知；
 - `tauri-plugin-autostart`：自启参数带 `--hidden`，启动时静默驻留托盘；
 - `tauri-plugin-notification`：窗口不在前台且未暂停时才发通知，按类型可关；
-- 窗口位置写入 `app_config_dir()/window-position.json`，退出与关闭时保存，
-  启动时恢复；明显越界的坐标丢弃并回落到居中。
+- 窗口位置写入 `app_config_dir()/window-position.json`，退出与关闭到托盘时保存，
+  启动时恢复；启动时用 `MonitorFromPoint` 校验坐标仍落在某个显示器上（且拒绝明显越界值），
+  否则丢弃并回落到居中。
 
 ## 5. Tauri v2 配置、窗口效果与托盘
 
